@@ -6,6 +6,75 @@ Enterprise Edition with `RMAN DUPLICATE ... FOR STANDBY FROM ACTIVE DATABASE` an
 The application runs on Windows and drives the Linux database servers over SSH (paramiko).
 No Oracle client is needed on the PC.
 
+## Screenshots
+
+Windows 11, light theme, native controls.
+
+![Home](docs/screenshots/01-home.png)
+
+| | |
+|---|---|
+| ![Profile and Quick start](docs/screenshots/02-profile.png) **Profile**: two server addresses and a login; **Detect everything** fills the rest | ![Build standby](docs/screenshots/04-build-standby.png) **Build standby**: eight stages, each with Preview and Run |
+| ![Pre-flight](docs/screenshots/03-preflight.png) **Pre-flight**: read-only checks before anything is built | ![Monitor](docs/screenshots/05-monitor.png) **Monitor**: broker state, lag and apply rate |
+| ![Role and protection](docs/screenshots/06-role-protection.png) **Role / protection**: switchover, failover, reinstate, protection mode | ![Logical standby](docs/screenshots/07-logical-standby.png) **Logical standby**: one-way conversion with readiness checks |
+
+## Requirements
+
+Check this list before the first run. Pre-flight verifies most of the server items and reports what is missing, but it
+cannot fix them.
+
+### On the Windows PC
+
+- Windows 10 or 11 (the supported platform; the newest look is on Windows 11).
+- Python 3.10 or later with `pip install -r requirements.txt` (PySide6 6.6+, paramiko 3.4+), or the `DGBuilder.exe`
+  built by `build_windows.bat`.
+- No Oracle client, no `sqlplus`, no `rman` on the PC. Everything runs on the servers over SSH.
+
+### Network and accounts
+
+- The PC reaches both servers on SSH (TCP 22).
+- The two servers reach each other on the listener port (1521 unless the listener uses another port; Detect reads the
+  real port). Open it in `firewalld` or any other firewall on both servers.
+- Each server can resolve the other one by the name or address you put in the profile. Without DNS, add both to
+  `/etc/hosts` on both servers.
+- An SSH login that is `root`, the Oracle software owner, or any user that can run `sudo -n -u <oracle owner>` without a
+  password and without `requiretty`. Detect uses read-only commands only.
+- The SYS password of the primary database. It is typed in the top bar, sent over stdin and never written to disk.
+- Clocks on both servers within a few seconds (Pre-flight warns above 5 s).
+
+### Primary server
+
+- Oracle Database Enterprise Edition, release 11.2 to 26ai, single instance (a RAC primary is blocked unless
+  "Allow RAC primary" is ticked).
+- Database open in ARCHIVELOG mode, started with an spfile, with a password file.
+- A listener process running. DG Builder adds the static entry and reloads it, but it does not start a listener.
+- Enough free space for archived logs and the standby redo logs that the build adds.
+
+### Standby server
+
+- The same operating system family, the same Oracle release and the same patch level as the primary.
+- Oracle Database **software only** installed (`ORACLE_HOME` exists, no database created), by the same OS owner and
+  groups as on the primary. DG Builder does not install Oracle software.
+- A listener process running. A missing one is reported as a warning because the standby may be prepared first.
+- Free disk space for the whole database plus the recovery area. Pre-flight compares the file sizes with the free space.
+- If the primary uses ASM disk groups for the standby files, Grid Infrastructure must be running on the standby and the
+  disk groups must already exist. Set `GRID_HOME` in the profile so that Pre-flight can read them with `asmcmd`.
+- No instance of the same name already running. Stage 3 refuses a database that is mounted or open.
+
+### Optional
+
+- **Active Data Guard** licence, only for stage 8 (open the standby read only).
+- **TDE**: FILE keystores with a non-local AUTO_LOGIN wallet are copied automatically. Other wallet types need TDE mode
+  `manual`.
+- **Flashback Database** on the old primary if you want to use **Reinstate** after a failover.
+
+### Tested environments
+
+- Automated tests run the whole build against fake Oracle tools that simulate 11.2, 12.1, 12.2, 18c, 19c, 21c and 26ai.
+  They check syntax and logic, not a real database.
+- Lab runs on real servers: Oracle 26ai (23.26.4), two Oracle Linux virtual machines, single instance, no ASM.
+  Other releases and other platforms are supported by design but have not been run in a lab yet.
+
 ## Reviewed revision (2026-12-19)
 
 See [REVIEW.md](REVIEW.md) for the architecture review, fixes, validation evidence and remaining risks.
@@ -172,15 +241,6 @@ The test suite runs the whole build against fake Oracle tools for 11.2, 12.1, 12
 `dgmgrl` and `rman` reject syntax that the simulated release rejects, so a clause that is wrong for a release fails the tests.
 Fake tools check syntax only; they do not replace a lab run on each release.
 
-## Requirements on the servers
-
-- SSH access; the SSH user is the Oracle owner, or can run `sudo -n -u <oracle owner>` without a password
-  and without `requiretty` (set "Run as").
-- Same Oracle release and platform on both servers; software installed on the standby, listener running.
-- Primary in ARCHIVELOG mode, Enterprise Edition. Versions 11.2 to 26ai are handled; `USING BACKUPSET`,
-  `COMPRESSED` and `SECTION SIZE` need 12.1 or later (11.2 uses image copy).
-- Standby is a single instance. A RAC primary is blocked unless "Allow RAC primary" is ticked.
-
 ## Security notes
 
 - The SYS password is sent on stdin to the remote script and is never written to disk or put on a
@@ -195,8 +255,8 @@ Fake tools check syntax only; they do not replace a lab run on each release.
 
 ## Known limitations
 
-- Original database workflows were developed against fake Oracle tools (see `tests/fakeora.py`), not a real
-  Oracle database or real SSH. This revision adds portable tests and was checked on Windows; see REVIEW.md.
+- Most workflows were developed against fake Oracle tools (see `tests/fakeora.py`); real-database runs are listed under
+  Requirements, Tested environments. This revision adds portable tests and was checked on Windows; see REVIEW.md.
 - The equivalent PyInstaller build was checked on Windows; the batch file's fresh-venv installation path
   was not independently exercised.
 - The protection mode, logical standby, detached job and source-standby features were tested only against the same fake tools.
