@@ -267,3 +267,7 @@ DG Builder follows the system it runs on (`dgb/theme.py`, `native_style_for`):
 | Linux | Fusion with the built-in Fluent rules |
 
 Light/dark follows the system setting unless chosen in the header. The **System controls** check box switches to the built-in Fluent style.
+
+## Repositories
+
+This project is developed in `DBHUB-ORACLE/DATABASE` (folder `APP/dg_builder_updated`) and mirrored automatically to `mghafari94/oracle-dg-builder` by a GitHub Actions workflow on every change.
