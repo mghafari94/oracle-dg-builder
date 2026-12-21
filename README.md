@@ -72,7 +72,8 @@ cannot fix them.
 
 - Automated tests run the whole build against fake Oracle tools that simulate 11.2, 12.1, 12.2, 18c, 19c, 21c and 26ai.
   They check syntax and logic, not a real database.
-- Lab runs on real servers: Oracle 26ai (23.26.4), two Oracle Linux virtual machines, single instance, no ASM.
+- Lab runs on real servers (virtual machines): Oracle Database Enterprise Edition 26ai, with file system storage and with ASM
+  (the first lab ran 23.26.4 on two Oracle Linux machines without ASM).
   Other releases and other platforms are supported by design but have not been run in a lab yet.
 
 ## Reviewed revision (2026-12-19)
