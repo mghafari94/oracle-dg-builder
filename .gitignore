@@ -1,0 +1,19 @@
+# PyInstaller / build output
+build/
+dist/
+*.spec
+.venv/
+venv/
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# build logs
+validation/build-*.log
+
+# local files
+*.bak
+*.bak2
+*.ico
