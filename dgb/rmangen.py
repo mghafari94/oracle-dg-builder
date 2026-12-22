@@ -5,11 +5,10 @@ Nothing in this module talks to a server, so everything here is unit tested.
 from __future__ import annotations
 
 import math
-import re
 from typing import List, Optional, Tuple
 
 from . import util, versions
-from .facts import Facts
+from .facts import DG_CONFIG_RE, Facts
 from .models import Profile
 
 GiB = 1024 ** 3
@@ -19,7 +18,7 @@ GiB = 1024 ** 3
 def merge_dg_config(existing: str, *names: str) -> str:
     """Add DB_UNIQUE_NAMEs to a LOG_ARCHIVE_CONFIG value, keeping what is already there."""
     existing = (existing or "").strip()
-    m = re.search(r"DG_CONFIG\s*=\s*\(([^)]*)\)", existing, re.I)
+    m = DG_CONFIG_RE.search(existing)
     cur = [x.strip() for x in m.group(1).split(",") if x.strip()] if m else []
     seen = {c.upper() for c in cur}
     for n in names:
@@ -210,8 +209,11 @@ def suggest_convert(dirs: List[str], prim_unique: str, stby_unique: str) -> List
     """Suggest datafile directory pairs: swap the primary unique name for the standby one."""
     out: List[List[str]] = []
     for d in dirs:
-        new = d
-        for a, b in ((prim_unique.upper(), stby_unique.upper()), (prim_unique.lower(), stby_unique.lower()),
+        # a whole path component first (/u01/orcl_data/ORCL -> only the last part changes) ...
+        new = "/".join((stby_unique.upper() if c == c.upper() else stby_unique.lower())
+                       if c.lower() == prim_unique.lower() else c for c in d.split("/"))
+        # ... and part of a component only when there is none
+        for a, b in () if new != d else ((prim_unique.upper(), stby_unique.upper()), (prim_unique.lower(), stby_unique.lower()),
                      (prim_unique, stby_unique)):
             if a in new:
                 new = new.replace(a, b)

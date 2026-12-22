@@ -190,8 +190,15 @@ def _role(ctx: Ctx) -> Tuple[str, str]:
 
 
 def _mrp_running(ctx: Ctx) -> int:
-    o = ctx.ora.sql(ctx.prof.standby, "select 'DGB|mrpn|'||count(*) from v$managed_standby where process like 'MRP%';", check=False)
-    return int(o.val("mrpn", "0") or 0)
+    # V$MANAGED_STANDBY is deprecated from 12.2; the releases that drop it have V$DATAGUARD_PROCESS
+    o = ctx.ora.sql(ctx.prof.standby, """
+select 'DGB|mrpn|'||count(*) from v$managed_standby where process like 'MRP%';
+select 'DGB|mrpn|'||count(*) from v$dataguard_process where name like 'MRP%';
+""", check=False)
+    counts = [int(r[0]) for r in o.all("mrpn") if r and r[0].isdigit()]
+    if not counts:        # "unknown" must not be taken for "stopped"
+        raise StageError("cannot tell whether Redo Apply is running on the standby: %s" % ("; ".join(o.errors()) or o.raw.strip()[-200:]))
+    return max(counts)
 
 
 def _need_name(ctx: Ctx) -> str:

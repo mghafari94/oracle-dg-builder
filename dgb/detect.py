@@ -375,8 +375,8 @@ def _apply_listener(det: Detection, ora: Ora, h: HostCfg, hp: HostProbe, inst_ho
     h.listener_name = h.listener_name or "LISTENER"
     h.listener_port = port or 1521
     det.add(WARN, "%s: no listener is running" % label,
-            "Using %s on port %d%s. Start the listener before building the standby; DG Builder adds the static entry "
-            "it needs to listener.ora itself." % (h.listener_name, h.listener_port, " (from listener.ora)" if port else " (default)"))
+            "Using %s on port %d%s. DG Builder adds the static entry it needs to listener.ora; build stage 2 starts a "
+            "stopped listener unless it belongs to Grid Infrastructure." % (h.listener_name, h.listener_port, " (from listener.ora)" if port else " (default)"))
 
 
 def _detect_primary(det: Detection, ora: Ora, prof: Profile) -> Optional[HostProbe]:
@@ -393,7 +393,8 @@ def _detect_primary(det: Detection, ora: Ora, prof: Profile) -> Optional[HostPro
         det.add(FAIL, "No running database instance on the primary %s" % P.host,
                 "A primary must be open. /etc/oratab lists: %s. Start the database, then detect again." % listed)
         return pp
-    inst = dbs[0]
+    wanted = P.oracle_sid.lower()
+    inst = next((i for i in dbs if i.sid.lower() == wanted), dbs[0])      # an SID typed by the user decides
     if len(dbs) > 1:
         det.add(WARN, "%d database instances are running on the primary: %s" % (len(dbs), ", ".join(i.sid for i in dbs)),
                 "Selected %s. Put another ORACLE_SID in the Primary server box and detect again if that is intended." % inst.sid)
@@ -504,7 +505,12 @@ def _detect_standby(det: Detection, ora: Ora, prof: Profile, pp: Optional[HostPr
     if taken:
         det.add(WARN, "Instances already running on the standby: %s" % ", ".join(taken),
                 "The build needs an idle auxiliary instance. Stop them or build on another server.")
-    sid = propose_standby_sid(P.oracle_sid, taken)
+    members = det.facts.dg_members() if det.facts else []
+    others = [m for m in members if m.lower() != P.db_unique_name.lower()]
+    if others:
+        det.add(INFO, "The primary already has other Data Guard members: %s" % ", ".join(others),
+                "A new name is proposed for this standby. To rebuild one of them, put its names back in the Standby server box.")
+    sid = propose_standby_sid(P.oracle_sid, taken + members)
     S.oracle_sid = sid
     S.db_unique_name = propose_standby_unique(sid, P.db_unique_name or P.oracle_sid)
     det.add(INFO, "Standby names are PROPOSED: ORACLE_SID %s, DB_UNIQUE_NAME %s" % (S.oracle_sid, S.db_unique_name),

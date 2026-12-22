@@ -10,7 +10,7 @@ from . import facts as factsmod
 from . import planner, rmangen, util, versions
 from .facts import Facts
 from .models import HostCfg, Profile, validate
-from .remote import Ora, Out
+from .remote import Ora
 
 OK, INFO, WARN, FAIL = "OK", "INFO", "WARN", "FAIL"
 GiB = 1024 ** 3
@@ -42,7 +42,7 @@ class Report:
 
 
 # --------------------------------------------------------------------------- remote probes
-def host_probe_script(h: HostCfg, other_host: str, fs_paths: List[str], compare_patches: bool,
+def host_probe_script(h: HostCfg, other: HostCfg, fs_paths: List[str], compare_patches: bool,
                       tde_dir: str = "") -> str:
     s = [
         'nearest() { d="$1"; while [ ! -d "$d" ] && [ "$d" != "/" ]; do d=$(dirname "$d"); done; echo "$d"; }',
@@ -55,7 +55,10 @@ def host_probe_script(h: HostCfg, other_host: str, fs_paths: List[str], compare_
         'emit sqlplus "$(sqlplus -V 2>&1 | tr \'\\n\' \' \' | tr \'|\' \' \')"',
         'emit pmon "$(ps -eo args 2>/dev/null | grep -c "^ora_pmon_${ORACLE_SID}\\$")"',
         "emit lsnr \"$(ps -eo args 2>/dev/null | grep -c '[t]nslsnr')\"",
-        'emit resolve "$(getent hosts %s | head -1 | awk \'{print $1}\')"' % util.sh(other_host),
+        'emit resolve "$(getent hosts %s | head -1 | awk \'{print $1}\')"' % util.sh(other.host),
+        # can this server open a TCP connection to the other server's listener? (/dev/tcp is a bash feature)
+        "if timeout 5 bash -c %s 2>/dev/null; then emit tcp ok; else emit tcp fail; fi"
+        % util.sh("exec 3<>/dev/tcp/%s/%d" % (other.host, int(other.listener_port))),
     ]
     for p in fs_paths:
         s.append('d=$(nearest %s); free=$(df -Pk "$d" 2>/dev/null | awk \'NR==2{print $4}\'); '
@@ -142,7 +145,6 @@ def build_suggestions(prof: Profile, facts: Facts, cpu_standby: int) -> Dict[str
                                                    prof.standby.db_unique_name)
     s["transport"] = "ASYNC"
     return s
-
 
 
 def apply_suggestions(prof: Profile, s: Dict[str, object], override: bool = False) -> List[str]:
@@ -232,6 +234,7 @@ def check_source(ora: Ora, prof: Profile, pf: Facts, secret: Optional[str], rep:
     rep.add(INFO, "The primary is still used lightly",
             "standby redo logs, broker registration and redo shipping are configured on the primary; the data copy is not.")
 
+
 # --------------------------------------------------------------------------- main entry
 def run_prechecks(ora: Ora, prof: Profile, secret: Optional[str] = None,
                   log: Callable[[str], None] = lambda s: None) -> Report:
@@ -299,6 +302,13 @@ def run_prechecks(ora: Ora, prof: Profile, secret: Optional[str] = None,
         if remote:
             rep.add(WARN, "Existing remote archive destinations on the primary",
                     "; ".join("dest_%s -> %s" % (d[0], d[3]) for d in remote))
+    others = [n for n in f.dg_members() if n.upper() != P.db_unique_name.upper()]
+    if S.db_unique_name.upper() in {n.upper() for n in others}:
+        rep.add(WARN, "%s is already in the Data Guard configuration of the primary (DG_CONFIG)" % S.db_unique_name,
+                "Fine when you rebuild that standby. For an additional standby choose another DB_UNIQUE_NAME.")
+    elif others:
+        rep.add(INFO, "The primary already has other Data Guard members: " + ", ".join(others),
+                "%s is added next to them." % S.db_unique_name)
     if f.p("dg_broker_start").upper() == "TRUE":
         rep.add(INFO, "Data Guard broker already running on the primary",
                 "If a configuration exists, the standby will be added to it.")
@@ -374,10 +384,10 @@ def run_prechecks(ora: Ora, prof: Profile, secret: Optional[str] = None,
     except ValueError:
         pass  # already reported as a control file failure
     # ASM-free checks for standby are separate (asmcmd).
-    log("Probing primary host ...")
-    po = ora.script(P, host_probe_script(P, S.host, [], prof.compare_patches, tde_dir), timeout=300)
-    log("Probing standby host ...")
-    so = ora.script(S, host_probe_script(S, P.host, fs_paths_s, prof.compare_patches), timeout=300)
+    log("Probing the primary and the standby host ...")
+    po, so = util.in_parallel(
+        lambda: ora.script(P, host_probe_script(P, S, [], prof.compare_patches, tde_dir), timeout=300),
+        lambda: ora.script(S, host_probe_script(S, P, fs_paths_s, prof.compare_patches), timeout=300))
     rep.hosts["primary"] = {"user": po.val("user"), "sqlplus": po.val("sqlplus")}
     rep.hosts["standby"] = {"user": so.val("user"), "sqlplus": so.val("sqlplus")}
 
@@ -391,7 +401,18 @@ def run_prechecks(ora: Ora, prof: Profile, secret: Optional[str] = None,
                     "Add it to DNS or /etc/hosts; tnsnames.ora entries use host names.")
         if o.val("lsnr", "0") == "0":
             rep.add(WARN if who == "Standby" else FAIL, "%s: no listener process is running" % who,
-                    "A listener must be running on both servers.")
+                    "Build stage 2 starts it." if who == "Standby" and not h.grid_home else
+                    "Start it first; a listener must be running on both servers.")
+    for who, o, target, there in (("Primary", po, S, so), ("Standby", so, P, po)):
+        if there.val("lsnr", "0") == "0" or not o.val("tcp"):
+            continue                                     # nothing listens there; already reported above
+        address = "%s:%d" % (target.host, int(target.listener_port))
+        if o.val("tcp") == "ok":
+            rep.add(OK, "%s: can connect to the other server's listener (%s)" % (who, address))
+        else:
+            rep.add(FAIL, "%s: cannot connect to the other server's listener (%s)" % (who, address),
+                    "A listener process runs there, so check the listener port and the firewall. With firewalld, as root on %s:\n"
+                    "firewall-cmd --permanent --add-port=%d/tcp && firewall-cmd --reload" % (target.host, int(target.listener_port)))
 
     pos, sos = po.val("os"), so.val("os")
     if pos and sos and pos != sos:

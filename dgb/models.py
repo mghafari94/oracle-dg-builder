@@ -151,13 +151,14 @@ class Profile:
         return p
 
 
-def shape_errors(p):
-    errors = []
-    for obj, default, prefix in [(p, Profile(), "Profile")]:
-        for f in fields(default):
-            value, example = getattr(obj, f.name), getattr(default, f.name)
-            if type(value) is not type(example):
-                errors.append("%s.%s must be %s" % (prefix, f.name, type(example).__name__))
+def shape_errors(p: Profile) -> list[str]:
+    """Wrong types, numbers out of range and unknown choices (a hand-edited profile file can contain anything)."""
+    errors: list[str] = []
+    default_profile = Profile()
+    for f in fields(default_profile):
+        value, example = getattr(p, f.name), getattr(default_profile, f.name)
+        if type(value) is not type(example):
+            errors.append("Profile.%s must be %s" % (f.name, type(example).__name__))
     for key in ("primary", "standby", "source"):
         host = getattr(p, key)
         if not isinstance(host, HostCfg):
@@ -202,14 +203,10 @@ def _check_host(h: HostCfg, who: str, errs: list[str]) -> None:
 
     if not util.HOST_RE.match(h.host or ""):
         bad("host name/IP is invalid")
-    if not (1 <= int(h.ssh_port) <= 65535):
-        bad("SSH port out of range")
     if not util.USER_RE.match(h.ssh_user or ""):
         bad("SSH user is invalid")
     if h.run_as and not util.USER_RE.match(h.run_as):
         bad("run-as user is invalid")
-    if h.auth not in AUTHS:
-        bad("auth must be password or key")
     if h.auth == "key" and not h.key_file:
         bad("key file is required for key authentication")
     if not util.is_fs_path(h.oracle_home or ""):
@@ -226,8 +223,6 @@ def _check_host(h: HostCfg, who: str, errs: list[str]) -> None:
         bad("TNS_ADMIN must be an absolute path without spaces")
     if not util.LISTENER_RE.match(h.listener_name or ""):
         bad("listener name is invalid")
-    if not (1 <= int(h.listener_port) <= 65535):
-        bad("listener port out of range")
     for attr in ("listener_home", "listener_ora"):
         v = getattr(h, attr)
         if v and not util.is_fs_path(v):
@@ -236,7 +231,7 @@ def _check_host(h: HostCfg, who: str, errs: list[str]) -> None:
 
 def validate(p: Profile) -> list[str]:
     """Return a list of human readable errors (empty list = profile is usable)."""
-    errs = shape_errors(p)
+    errs = shape_errors(p)        # types, ranges and choices; everything below relies on them
     if errs:
         return errs
     if not util.CFGNAME_RE.match(p.config_name or ""):
@@ -247,21 +242,11 @@ def validate(p: Profile) -> list[str]:
         errs.append("Primary and standby DB_UNIQUE_NAME must be different")
     if p.primary.host and p.primary.host == p.standby.host and p.primary.oracle_home == p.standby.oracle_home:
         errs.append("Primary and standby must not share host and ORACLE_HOME")
-    if p.build_method not in ("duplicate", "restore_service", "backup_restore"):
-        errs.append("Build method must be duplicate, restore_service or backup_restore")
     if p.build_method != "duplicate" and p.source_kind == "standby":
         errs.append("Build source = standby is only available with the duplicate method")
     if p.build_method == "backup_restore":
         if not util.is_fs_path(p.stage_dir or ""):
             errs.append("Backup staging directory must be an absolute path without spaces, visible on both servers")
-        if p.dup_method == "image":
-            pass
-    if not (1 <= int(p.restore_batch) <= 200):
-        errs.append("Restore batch must be between 1 and 200 datafiles")
-    if not (0 <= int(p.inc_rounds) <= 10):
-        errs.append("Incremental rounds must be between 0 and 10")
-    if p.source_kind not in ("primary", "standby"):
-        errs.append("Source kind must be primary or standby")
     if p.source_kind == "standby":
         _check_host(p.source, "Source standby", errs)
         names = {p.primary.db_unique_name.upper(), p.standby.db_unique_name.upper()}
@@ -269,10 +254,6 @@ def validate(p: Profile) -> list[str]:
             errs.append("Source standby DB_UNIQUE_NAME must differ from the primary and the new standby")
         if p.source.host == p.standby.host and p.source.oracle_home == p.standby.oracle_home:
             errs.append("Source standby and new standby must not share host and ORACLE_HOME")
-    if int(p.net_mbps or 0) < 0 or int(p.net_mbps or 0) > 1000000:
-        errs.append("Throughput must be between 0 and 1000000 MB/s")
-    if p.layout not in LAYOUTS:
-        errs.append("Layout must be omf or convert")
     for attr, label in (("data_dest", "Data destination"), ("redo_dest", "Redo destination"),
                         ("fra_dest", "Recovery area destination")):
         v = getattr(p, attr)
@@ -301,8 +282,6 @@ def validate(p: Profile) -> list[str]:
         for c in [x.strip() for x in p.control_files.split(",")]:
             if not util.is_asm_or_fs(c):
                 errs.append("Control file location is invalid: %s" % c)
-    if p.dup_method not in DUP_METHODS:
-        errs.append("Duplicate method must be image, backupset or compressed")
     if p.section_size:
         try:
             util.parse_size(p.section_size)
@@ -310,20 +289,10 @@ def validate(p: Profile) -> list[str]:
             errs.append("Section size is invalid (example: 32G)")
         if p.dup_method == "image":
             errs.append("Section size needs the backupset or compressed method")
-    if not (1 <= int(p.channels) <= 64):
-        errs.append("Channels must be between 1 and 64")
-    if p.transport not in TRANSPORTS:
-        errs.append("Transport must be one of %s" % ", ".join(TRANSPORTS))
-    if p.protection not in PROTECTIONS:
-        errs.append("Protection mode must be one of %s" % ", ".join(PROTECTIONS))
     if p.protection == "MaxAvailability" and p.transport == "ASYNC":
         errs.append("MaxAvailability needs SYNC or FASTSYNC transport")
-    if p.standby_kind not in ("physical", "logical"):
-        errs.append("Standby kind must be physical or logical")
     if p.logical_name and not util.DBNAME_RE.match(p.logical_name):
         errs.append("Logical standby DB_NAME is invalid (1-8 letters, digits or underscore, starting with a letter)")
-    if p.tde_mode not in ("auto", "manual"):
-        errs.append("TDE mode must be auto or manual")
     if p.wallet_target and not util.is_fs_path(p.wallet_target):
         errs.append("Wallet target must be an absolute path without spaces")
     return errs

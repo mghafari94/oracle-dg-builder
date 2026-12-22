@@ -26,7 +26,7 @@ def main(path: str) -> int:
     from PySide6.QtCore import QBuffer, QByteArray, QIODevice
     from PySide6.QtWidgets import QApplication
     from . import gui
-    app = QApplication.instance() or QApplication([])  # noqa: F841
+    app = QApplication.instance() or QApplication([])      # QPixmap needs a running application
     pngs = []
     for sz in SIZES:
         ba = QByteArray()
@@ -37,6 +37,7 @@ def main(path: str) -> int:
     with open(path, "wb") as f:
         f.write(build_ico(pngs))
     print("wrote %s (%d sizes)" % (path, len(pngs)))
+    del app
     return 0
 
 

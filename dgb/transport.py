@@ -4,20 +4,23 @@ SshTransport drives the Linux servers over SSH (paramiko).  LocalTransport runs
 the very same scripts in a local bash and is used by the test-suite with stub
 Oracle binaries.
 
-Scripts are uploaded to /tmp and executed with ``bash <file>``.  Scripts never
-contain a password.  The SYS password is sent as the first line of stdin and is
-read by the script into a shell variable, so it is never in a command line and
-never written to disk by this program.
+A script travels over the stdin of one SSH channel into a private temporary file (mode 600, removed on exit) and is
+executed with ``bash <file>``; no SFTP subsystem is needed.  Scripts never contain a password.  The SYS password
+follows the script on stdin and is read into a shell variable, so it is never in a command line and never written to
+disk by this program.
 """
 from __future__ import annotations
 
+import base64
 import codecs
+import hashlib
 import os
+import select
+import socket
 import subprocess
 import tempfile
 import threading
 import time
-import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Callable, Optional
@@ -41,6 +44,31 @@ class RunResult:
 
 
 LineCb = Optional[Callable[[str], None]]
+
+
+class _Output:
+    """Collects raw output and hands complete lines to a callback while the command is still running."""
+
+    def __init__(self, on_line: LineCb = None) -> None:
+        self.raw = bytearray()
+        self._on_line = on_line
+        self._dec = codecs.getincrementaldecoder("utf-8")("replace")
+        self._tail = ""
+
+    def feed(self, data: bytes) -> None:
+        self.raw += data
+        if self._on_line:
+            *lines, self._tail = (self._tail + self._dec.decode(data)).split("\n")
+            for line in lines:
+                self._on_line(line)
+
+    def close(self) -> None:
+        if self._on_line and self._tail:
+            self._on_line(self._tail)
+            self._tail = ""
+
+    def text(self) -> str:
+        return self.raw.decode("utf-8", "replace")
 
 
 class Transport(ABC):
@@ -86,44 +114,33 @@ class LocalTransport(Transport):
             if secret is not None:
                 proc.stdin.write((secret + "\n").encode())
             proc.stdin.close()
-            out_lines = []
-            dec = codecs.getincrementaldecoder("utf-8")("replace")
+            out = _Output(on_line)
+            fd = proc.stdout.fileno()
             deadline = time.monotonic() + timeout
-            buf = ""
-            while True:
-                if self._cancel.is_set():
-                    self._kill(proc)
-                chunk = proc.stdout.read1(4096) if hasattr(proc.stdout, "read1") else proc.stdout.read(4096)
-                if not chunk:
-                    break
-                buf += dec.decode(chunk)
-                while "\n" in buf:
-                    line, buf = buf.split("\n", 1)
-                    out_lines.append(line)
-                    if on_line:
-                        on_line(line)
-                if time.monotonic() > deadline:
-                    self._kill(proc)
-                    raise TransportError("timeout after %ds" % timeout)
-            if buf:
-                out_lines.append(buf)
-                if on_line:
-                    on_line(buf)
-            rc = proc.wait()
-            return RunResult(rc, "\n".join(out_lines) + ("\n" if out_lines else ""))
+            try:
+                while True:
+                    self.check_cancel()
+                    if time.monotonic() > deadline:
+                        raise TransportError("timeout after %ds" % timeout)
+                    if not select.select([fd], [], [], 0.1)[0]:
+                        continue
+                    data = os.read(fd, 65536)
+                    if not data:
+                        break
+                    out.feed(data)
+            except BaseException:
+                proc.kill()
+                proc.wait()
+                raise
+            finally:
+                proc.stdout.close()
+            out.close()
+            return RunResult(proc.wait(), out.text())
         finally:
             try:
                 os.unlink(path)
             except OSError:
                 pass
-
-    @staticmethod
-    def _kill(proc) -> None:
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        raise Cancelled("cancelled by user")
 
     def read_file(self, h, path):
         try:
@@ -153,6 +170,7 @@ class SshTransport(Transport):
         self.known_hosts = known_hosts
         self.confirm_hostkey = confirm_hostkey
         self._clients: dict = {}
+        self._connect_lock = threading.RLock()   # checks of both servers run in parallel; connect one at a time
 
     @staticmethod
     def host_key(h: HostCfg) -> str:
@@ -160,6 +178,10 @@ class SshTransport(Transport):
 
     # connection ---------------------------------------------------------
     def _client(self, h: HostCfg):
+        with self._connect_lock:
+            return self._client_locked(h)
+
+    def _client_locked(self, h: HostCfg):
         key = self.host_key(h)
         cli = self._clients.get(key)
         if cli is not None:
@@ -176,8 +198,7 @@ class SshTransport(Transport):
 
         class _Policy(pm.MissingHostKeyPolicy):
             def missing_host_key(self, client, hostname, hkey):
-                fp = "SHA256:" + __import__("base64").b64encode(
-                    __import__("hashlib").sha256(hkey.asbytes()).digest()).decode().rstrip("=")
+                fp = "SHA256:" + base64.b64encode(hashlib.sha256(hkey.asbytes()).digest()).decode().rstrip("=")
                 if transport.confirm_hostkey and transport.confirm_hostkey(hostname, fp):
                     client.get_host_keys().add(hostname, hkey.get_name(), hkey)
                     if transport.known_hosts:
@@ -221,18 +242,17 @@ class SshTransport(Transport):
             return "sudo -n -u %s %s" % (sh(h.run_as), cmd)
         return cmd
 
-    def _exec(self, h: HostCfg, cmd: str, stdin: Optional[bytes] = None, timeout: int = 60,
-              secret_first: bool = False, on_line: LineCb = None):
+    def _exec(self, h: HostCfg, cmd: str, stdin: Optional[bytes] = None, timeout: int = 60, on_line: LineCb = None):
         self.check_cancel()
         try:
-            return self._exec_connected(h, cmd, stdin, timeout, secret_first, on_line)
+            return self._exec_connected(h, cmd, stdin, timeout, on_line)
         except (self._pm.SSHException, OSError, EOFError) as exc:
             client = self._clients.pop(self.host_key(h), None)
             if client is not None:
                 client.close()
             raise TransportError("SSH command on %s failed: %s" % (h.host, exc)) from exc
 
-    def _exec_connected(self, h, cmd, stdin, timeout, secret_first, on_line):
+    def _exec_connected(self, h: HostCfg, cmd: str, stdin: Optional[bytes], timeout: int, on_line: LineCb):
         cli = self._client(h)
         chan = cli.get_transport().open_session(timeout=15)
         try:
@@ -242,76 +262,45 @@ class SshTransport(Transport):
             if stdin:
                 chan.sendall(stdin)
             chan.shutdown_write()
-            dec = codecs.getincrementaldecoder("utf-8")("replace")
-            raw = bytearray()
-            text_buf = ""
-            lines: list[str] = []
+            out = _Output(on_line)
+            chan.settimeout(0.2)              # how often cancel and the deadline are looked at
             deadline = time.monotonic() + timeout
+            quiet_after_exit = 0
             while True:
-                if self._cancel.is_set():
-                    chan.close()
-                    raise Cancelled("cancelled by user")
-                got = False
-                while chan.recv_ready():
-                    data = chan.recv(65536)
-                    if not data:
-                        break
-                    got = True
-                    raw += data
-                    if on_line:
-                        text_buf += dec.decode(data)
-                        while "\n" in text_buf:
-                            line, text_buf = text_buf.split("\n", 1)
-                            lines.append(line)
-                            on_line(line)
-                if chan.exit_status_ready() and not chan.recv_ready():
-                    # drain whatever is left
-                    while True:
-                        data = chan.recv(65536) if chan.recv_ready() else b""
-                        if not data:
-                            break
-                        raw += data
-                        if on_line:
-                            text_buf += dec.decode(data)
-                            while "\n" in text_buf:
-                                line, text_buf = text_buf.split("\n", 1)
-                                lines.append(line)
-                                on_line(line)
-                    break
+                self.check_cancel()
                 if time.monotonic() > deadline:
-                    chan.close()
                     raise TransportError("timeout after %ds running remote command" % timeout)
-                if not got:
-                    time.sleep(0.05)
-            if on_line and text_buf:
-                on_line(text_buf)
-            rc = chan.recv_exit_status()
-            return rc, bytes(raw)
+                try:
+                    data = chan.recv(65536)
+                except socket.timeout:
+                    # The exit status can arrive BEFORE the last output, so read on until EOF.  Only a background
+                    # process that inherited stdout keeps the channel open; give up on it after 2 quiet seconds.
+                    quiet_after_exit = quiet_after_exit + 1 if chan.exit_status_ready() else 0
+                    if quiet_after_exit >= 10:
+                        break
+                    continue
+                if not data:
+                    break
+                quiet_after_exit = 0
+                out.feed(data)
+            out.close()
+            if not chan.status_event.wait(10) or chan.exit_status == -1:
+                # a dropped connection must never look like a finished command with short output
+                raise TransportError("the command on %s ended without an exit status (connection lost, or it was killed)" % h.host)
+            return chan.exit_status, bytes(out.raw)
         finally:
             chan.close()
 
-
     # API ----------------------------------------------------------------
     def run(self, h, script, secret=None, timeout=900, on_line=None) -> RunResult:
-        self.check_cancel()
-        cli = self._client(h)
-        remote = "/tmp/dgb_%s.sh" % uuid.uuid4().hex[:12]
-        sftp = cli.open_sftp()
-        try:
-            with sftp.open(remote, "w") as f:
-                f.write(script)
-            sftp.chmod(remote, 0o644)
-        finally:
-            sftp.close()
-        try:
-            cmd = self._wrap(h, "bash %s" % remote)
-            stdin = (secret + "\n").encode() if secret is not None else None
-            rc, raw = self._exec(h, cmd, stdin=stdin, timeout=timeout, on_line=on_line)
-        finally:
-            try:
-                self._exec(h, "rm -f %s" % remote, timeout=20)
-            except Exception:  # noqa: BLE001
-                pass
+        body = script.encode("utf-8")
+        # 'head -c' takes exactly the script from stdin and leaves the password line for the script itself.  The size
+        # check stops a script that was cut off by a lost connection from running half.
+        boot = ("umask 077; f=$(mktemp /tmp/dgb_XXXXXXXXXX) || exit 97; trap 'rm -f \"$f\"' EXIT; trap 'exit 143' HUP INT TERM; "
+                "head -c %d > \"$f\"; [ \"$(wc -c < \"$f\")\" -eq %d ] || { echo 'DG Builder: script upload incomplete'; exit 96; }; "
+                "umask 022; bash \"$f\"" % (len(body), len(body)))
+        stdin = body + ((secret + "\n").encode() if secret is not None else b"")
+        rc, raw = self._exec(h, self._wrap(h, "bash -c %s" % sh(boot)), stdin=stdin, timeout=timeout, on_line=on_line)
         return RunResult(rc, raw.decode("utf-8", "replace"))
 
     def read_file(self, h, path):
@@ -319,11 +308,16 @@ class SshTransport(Transport):
         return raw if rc == 0 else None
 
     def write_file(self, h, path, data, mode=None):
-        tail = " && chmod %s %s" % (mode, sh(path)) if mode else ""
+        """Write through a temporary file next to the target: a connection that drops half way leaves the old file
+        intact.  'cat >' keeps owner, permissions and links of an existing file."""
+        target, tmp = sh(path), sh(path + ".dgb.tmp")
         # Restrict both existing and newly created wallet files before writing bytes.
-        private = ("umask 077; if [ -e %s ]; then chmod 600 %s || exit 1; fi; " % (sh(path), sh(path))) \
+        private = ("umask 077; if [ -e %s ]; then chmod 600 %s || exit 1; fi; " % (target, target)) \
             if mode == "600" else "umask 022; "
-        inner = private + "cat > %s%s" % (sh(path), tail)
+        tail = " && chmod %s %s" % (mode, target) if mode else ""
+        inner = (private + "trap \"rm -f %s\" EXIT; cat > %s && [ \"$(wc -c < %s)\" -eq %d ] && cat %s > %s%s"
+                 % (tmp, tmp, tmp, len(data), tmp, target, tail))
         rc, raw = self._exec(h, self._wrap(h, "bash -c %s" % sh(inner)), stdin=data, timeout=120)
         if rc != 0:
-            raise TransportError("cannot write %s on %s: %s" % (path, h.host, raw.decode("utf-8", "replace").strip()))
+            raise TransportError("cannot write %s on %s: %s" % (path, h.host, raw.decode("utf-8", "replace").strip()
+                                                                or "incomplete transfer"))

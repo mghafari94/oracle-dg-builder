@@ -1,3 +1,37 @@
+# DG Builder review — 2026-12-22 (version 1.1.0)
+
+A read of every module, with a regression test for each behaviour that changed (`tests/test_review_2026_12.py`,
+`tests/test_ssh.py`). Not run on Windows or against a real Oracle database.
+
+## Defects fixed
+
+| Area | Before | Now |
+|---|---|---|
+| SSH | A dropped connection looked like a finished command with empty output, so a running RMAN job could be reported as failed | An error that the job follower retries |
+| SSH | Output that arrives after the exit status was lost | Read until end of file |
+| Second standby | `ADD DATABASE` failed with ORA-16698: the spfile copy carried the primary's `LOG_ARCHIVE_DEST_n` | Stage 5 clears copied destinations |
+| Second standby | Detect could propose the name of an existing standby | Names in `DG_CONFIG` are skipped |
+| Detect | The SID typed by the user was ignored when several instances run | It decides |
+| Active Data Guard | When opening failed, Redo Apply stayed off | Apply is switched on again; an open standby is recognised |
+| Reinstate | Success was reported as a failure (wrong DGMGRL message expected) | The documented message is matched |
+| Verify, Monitor | After a failover, sequence numbers of the old incarnation were compared | Current incarnation only |
+| Standby redo logs | Too small logs were counted when sizes are mixed | Only usable logs count |
+| Redo Apply check | An unreadable view counted as "stopped" (logical standby) | `V$DATAGUARD_PROCESS` as second source, else an error |
+| Monitor page | Auto refresh could open a new dialog every 30 s and locked the fields while typing | No dialogs; fields stay usable |
+| File writes | A connection lost during a write could truncate `listener.ora` or `tnsnames.ora` | Temporary file, size check, then replace the content |
+
+## Faster and simpler
+
+- One SSH channel per script instead of three (upload over SFTP, run, delete); servers without SFTP work too.
+- Primary facts need 2 SQL*Plus sessions instead of 11; pre-flight probes, Monitor and Verify read both servers at once.
+- Job, broker and apply checks start with short waits.
+- Stage 2 creates a missing `listener.ora` and starts a stopped listener on a software-only standby.
+- Pre-flight tests the TCP connection between the servers and prints the `firewall-cmd` line when it is blocked.
+- Pages can be switched while a task runs; a blocked build opens the Pre-flight table; expected errors log no traceback.
+- `forms.py` was split from `gui.py`; duplicate job followers, check tables and unreachable validation were removed.
+
+---
+
 # DG Builder review — 2026-12-19
 
 ## Assessment and architecture
@@ -63,20 +97,19 @@ for release-specific lab validation, not grounds for claiming production readine
 ## Remaining risks and recommended lab checks
 
 1. Server changes span SQL, RMAN and file writes without a transaction/rollback. Configuration writes are
-   backed up but remain non-atomic remotely. A failed stage can leave a partly configured database.
+   backed up and written through a temporary file with a size check. A failed stage can leave a partly configured database.
 2. `NOFILENAMECHECK`, host aliases and shared storage require operator review: different host strings do
    not prove different physical storage. Previews and existing name/path checks cannot establish that.
 3. Resume markers identify job steps, not an immutable fingerprint of the entire profile and file list.
    Do not change build method, storage mapping or source between a failure and resume without inspection.
    Concurrent app instances are not coordinated by a robust server lock.
-4. Verify mixed-size standby redo logs: the existing aggregation uses maximum size and total count, so
-   it can overestimate the number of sufficiently sized logs. Protection checks count logs rather than
-   fully validating sizes per redo thread. Broker readiness is not a substitute for inspecting this.
+4. Protection checks count standby redo logs rather than fully validating sizes per redo thread. Broker readiness is
+   not a substitute for inspecting this.
 5. Restore/backup modes, source-standby duplication, CDB logical conversion, RMAN recovery tolerances,
    and version-specific broker syntax remain experimental as documented in the original README.
-   The abort button targets duplicate jobs only; cancellation is not a server-side rollback.
+   Aborting a job is not a server-side rollback.
 6. `orapwd` still briefly receives its password in argv. Python strings cannot guarantee secret erasure.
-   Failed/cancelled SSH cleanup may leave non-secret temporary scripts. Review server access and logs.
+   Review server access and logs.
 7. Role swap changes the profile's host roles but does not redesign its standby storage layout; review
    storage before using that profile for a new build. MaxProtection is read/applied live in the protection
    tab but remains outside the build profile's two protection choices.

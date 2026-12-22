@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 import shlex
+from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 
 SID_RE = re.compile(r"^\+?[A-Za-z0-9_]{1,30}\Z")
 DBNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,7}\Z")
@@ -35,7 +37,6 @@ def parse_size(text: str) -> int:
     m = SIZE_RE.match(text or "")
     if not m:
         raise ValueError("invalid size: %r" % text)
-    from decimal import Decimal
     result = int(Decimal(m.group(1)) * _UNITS[m.group(2).upper()])
     if not 0 < result <= 2**63 - 1:
         raise ValueError("size must be positive and fit in a signed 64-bit byte count")
@@ -66,8 +67,7 @@ def sh(s: str) -> str:
 def mask(text: str, secrets) -> str:
     """Replace every non-empty secret in text by ******."""
     for s in sorted(set(filter(None, secrets)), key=len, reverse=True):
-        if s:
-            text = text.replace(s, "******")
+        text = text.replace(s, "******")
     return text
 
 
@@ -95,3 +95,10 @@ def parse_version(v: str) -> tuple[int, int]:
 
 def ver_ge(v: tuple[int, int], major: int, minor: int = 0) -> bool:
     return v >= (major, minor)
+
+
+def in_parallel(*jobs) -> list:
+    """Run callables at the same time and return their results in order; waits for all, then raises the first error."""
+    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        futures = [pool.submit(j) for j in jobs]
+    return [f.result() for f in futures]

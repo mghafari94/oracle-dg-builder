@@ -2,10 +2,7 @@
 import os
 import subprocess
 
-import pytest
-
 from dgb import detect
-from dgb.models import validate
 from dgb.remote import Out
 from dgb.transport import LocalTransport
 

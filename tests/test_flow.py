@@ -98,7 +98,7 @@ def test_full_build_asm_to_asm(env):
     ctx = mkctx(env)
     prof = env["prof"]
     # 1 primary
-    r = run_stage(ctx, "primary")
+    run_stage(ctx, "primary")
     p = state_of(env["prim"])
     assert p["db"]["force_logging"] == "YES"
     assert p["params"]["standby_file_management"] == "AUTO"
@@ -226,7 +226,7 @@ def test_all_generated_scripts_are_valid_bash(env, tmp_path):
     for sid in ("primary", "network", "standby", "duplicate", "post", "broker", "verify"):
         run_stage(ctx, sid)
     prechecks.run_prechecks(env["ora"], env["prof"], env["pw"])
-    assert len(env["tr"].scripts) > 40
+    assert len(env["tr"].scripts) > 30
     seen = set()
     for i, sc in enumerate(env["tr"].scripts):
         if sc in seen:

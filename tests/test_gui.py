@@ -1,5 +1,4 @@
 """Offscreen GUI tests (Qt platform 'offscreen'), running the real code paths against the fake Oracle homes."""
-import json
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")

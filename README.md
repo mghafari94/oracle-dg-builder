@@ -47,7 +47,7 @@ cannot fix them.
 - Oracle Database Enterprise Edition, release 11.2 to 26ai, single instance (a RAC primary is blocked unless
   "Allow RAC primary" is ticked).
 - Database open in ARCHIVELOG mode, started with an spfile, with a password file.
-- A listener process running. DG Builder adds the static entry and reloads it, but it does not start a listener.
+- A listener process running. DG Builder adds the static entry and reloads it.
 - Enough free space for archived logs and the standby redo logs that the build adds.
 
 ### Standby server
@@ -55,7 +55,8 @@ cannot fix them.
 - The same operating system family, the same Oracle release and the same patch level as the primary.
 - Oracle Database **software only** installed (`ORACLE_HOME` exists, no database created), by the same OS owner and
   groups as on the primary. DG Builder does not install Oracle software.
-- A listener process running. A missing one is reported as a warning because the standby may be prepared first.
+- A listener. Build stage 2 creates `listener.ora` when the home has none and starts a stopped listener. A listener
+  that belongs to Grid Infrastructure is not started by DG Builder: use `srvctl start listener`.
 - Free disk space for the whole database plus the recovery area. Pre-flight compares the file sizes with the free space.
 - If the primary uses ASM disk groups for the standby files, Grid Infrastructure must be running on the standby and the
   disk groups must already exist. Set `GRID_HOME` in the profile so that Pre-flight can read them with `asmcmd`.
@@ -96,8 +97,8 @@ For reproducible dependencies from this review, use `requirements-tested.txt` in
 For resuming an existing build, preview and run the relevant individual stage; a running standby can
 legitimately block a new full-build pre-flight. Individual stages retain their own targeted checks.
 Closing during work requests local cancellation and leaves the window open until the worker finishes;
-close again afterwards. Detached server jobs continue. **Abort duplicate job** applies only to the
-`duplicate` method; restore/backup jobs still need server-side operator intervention to abort.
+close again afterwards. Detached server jobs continue. **Abort build job** stops
+the detached RMAN job of the current build method on the server.
 
 ## Run
 
@@ -167,7 +168,7 @@ Honest summary: no tool can guarantee that a build of 100+ TB succeeds. What thi
 - **Re-attach:** run stage 4 again at any time (also after restarting the application). If the job is still running
   the application re-attaches and shows the last 100 log lines and then follows the log. If the job has finished,
   stage 4 reports its result.
-- **Cancel** in the application does not stop the job. Use **Abort duplicate job** to stop it on the server.
+- **Cancel** in the application does not stop the job. Use **Abort build job** to stop it on the server.
 - **The SYS password** is handed to the job through a private fifo (mode 600). It is read once into a shell variable
   that is not exported, and it is never in a file, in argv or in the environment. `run.sh` contains no secret.
 - **Not resumable:** an active duplicate that fails cannot be continued. The application tells you so, shows the RMAN
@@ -254,6 +255,17 @@ Fake tools check syntax only; they do not replace a lab run on each release.
   between `# DGB BEGIN` / `# DGB END` markers and a `.dgb.bak.<timestamp>` backup is made first.
 - Log files: `%APPDATA%\DGBuilder`, with passwords masked.
 
+## Adding another standby
+
+A primary that already has a standby can get another one. Use a new profile (Save as...) and put the new server in
+Quick start.
+
+- Detect reads `DG_CONFIG` of the primary and proposes names that no existing member uses.
+- Pre-flight lists the existing members and warns when the chosen `DB_UNIQUE_NAME` is already one of them.
+- Stage 5 clears the redo transport destinations that came to the new standby with the primary's spfile; the broker
+  refuses a new member that has them (ORA-16698) and creates its own.
+- Stage 6 adds the new database to the existing broker configuration. The other standby is not changed.
+
 ## Known limitations
 
 - Most workflows were developed against fake Oracle tools (see `tests/fakeora.py`); real-database runs are listed under
@@ -328,6 +340,11 @@ DG Builder follows the system it runs on (`dgb/theme.py`, `native_style_for`):
 | Linux | Fusion with the built-in Fluent rules |
 
 Light/dark follows the system setting unless chosen in the header. The **System controls** check box switches to the built-in Fluent style.
+
+### SSH layer tests
+
+`tests/test_ssh.py` runs the SSH transport against an in-process SSH server: lost connections, late output, timeouts,
+cancel, partial file transfers, parallel use of one connection and host key handling.
 
 ## Repositories
 

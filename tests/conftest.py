@@ -1,6 +1,7 @@
 import json
 import os
-import stat
+import socket
+import subprocess
 import sys
 
 import pytest
@@ -10,7 +11,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from dgb.models import HostCfg, Profile  # noqa: E402
 from dgb.remote import Ora  # noqa: E402
 from dgb.transport import LocalTransport  # noqa: E402
-import subprocess  # noqa: E402
 
 
 class RecordingTransport(LocalTransport):
@@ -102,10 +102,13 @@ def env(tmp_path):
     tr = RecordingTransport()
     ora = Ora(tr, logs.append)
     lsnr = subprocess.Popen(["bash", "-c", "exec -a tnslsnr sleep 300"])
+    port = socket.create_server(("127.0.0.1", 0))         # what the pre-flight connection test connects to
+    P.listener_port = S.listener_port = port.getsockname()[1]
     yield {"prof": prof, "tr": tr, "ora": ora, "logs": logs, "prim": prim, "stby": stby, "tmp": tmp_path,
            "pw": "Sys_pw1"}
     lsnr.kill()
     lsnr.wait()
+    port.close()
 
 
 def state_of(home):

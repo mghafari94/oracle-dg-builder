@@ -10,14 +10,14 @@ from __future__ import annotations
 import re
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
 from . import facts as factsmod
 from . import netconf, rmangen, util, versions
 from .facts import Facts
 from .models import HostCfg, Profile, validate
-from .remote import Ora, Out, READ_SECRET, sqlplus_block, sqlplus_remote_block
+from .remote import Ora, Out, sqlplus_block, sqlplus_remote_block
 from . import job as jobmod
 from . import methods
 from .transport import Transport
@@ -188,13 +188,43 @@ def _read_text(ctx: Ctx, h: HostCfg, path: str) -> Optional[str]:
     return None if raw is None else raw.decode("utf-8", "replace")
 
 
+def _new_listener_ora(h: HostCfg) -> str:
+    """A minimal listener.ora for a home that has none yet (software-only installation)."""
+    return netconf.wrap("LISTENER " + h.listener_name,
+                        "%s =\n  (DESCRIPTION_LIST =\n    (DESCRIPTION =\n"
+                        "      (ADDRESS = (PROTOCOL = TCP)(HOST = %s)(PORT = %d))\n    )\n  )"
+                        % (h.listener_name, h.host, int(h.listener_port)))
+
+
+def _reload_listener(ctx: Ctx, h: HostCfg) -> None:
+    """Reload the listener; start it when it is not running (not under Grid Infrastructure, which owns its listener)."""
+    def lsnrctl(verb: str) -> Out:
+        return ctx.ora.script(h, "lsnrctl %s %s 2>&1\n" % (verb, util.sh(h.listener_name)),
+                              extra_home=h.effective_listener_home(), timeout=120)
+
+    o = lsnrctl("reload")
+    if not o.errors():
+        ctx.log("  %s: listener %s reloaded" % (h.host, h.listener_name))
+        return
+    if "TNS-12541" not in o.errors():
+        raise StageError("lsnrctl reload failed on %s: %s" % (h.host, "; ".join(o.errors())))
+    if h.grid_home:
+        raise StageError("listener %s is not running on %s. It belongs to Grid Infrastructure: start it with "
+                         "'srvctl start listener' and run this stage again." % (h.listener_name, h.host))
+    ctx.log("  %s: listener %s is not running - starting it" % (h.host, h.listener_name))
+    o = lsnrctl("start")
+    if o.errors():
+        raise StageError("lsnrctl start failed on %s: %s\n%s" % (h.host, "; ".join(o.errors()), o.raw.strip()[-400:]))
+    ctx.log("  %s: listener %s started" % (h.host, h.listener_name))
+
+
 def _backup_and_write(ctx: Ctx, h: HostCfg, path: str, old: Optional[str], new: str) -> None:
     if old:
         ctx.tr.write_file(h, "%s.dgb.bak.%s" % (path, time.strftime("%Y%m%d%H%M%S")), old.encode(), None)
     ctx.tr.write_file(h, path, new.encode(), None)
 
 
-def _net_hosts(prof: Profile) -> List[HostCfg]:
+def net_hosts(prof: Profile) -> List[HostCfg]:
     hs = [prof.primary, prof.standby]
     if prof.use_source:
         hs.append(prof.source)
@@ -215,7 +245,7 @@ def stage_network(ctx: Ctx, preview: bool = False) -> str:
     f = ctx.need_facts()
     aliases = _net_aliases(prof, f)
     lines = []
-    for h in _net_hosts(prof):
+    for h in net_hosts(prof):
         lines.append("# %s: %s" % (h.host, tns_path(h)))
         for alias, ah, svc in aliases:
             lines.append(netconf.tns_entry(alias, ah.host, int(ah.listener_port), svc))
@@ -228,7 +258,7 @@ def stage_network(ctx: Ctx, preview: bool = False) -> str:
 
     # tnsnames.ora on every server involved
     done_paths = set()
-    for h in _net_hosts(prof):
+    for h in net_hosts(prof):
         path = tns_path(h)
         if (h.host, path) in done_paths:
             continue
@@ -261,9 +291,12 @@ def stage_network(ctx: Ctx, preview: bool = False) -> str:
             continue
         old = _read_text(ctx, h, path)
         if old is None:
-            raise StageError("%s not found on %s. Set the listener.ora path in the profile or choose manual listener handling." % (path, h.host))
+            if ctx.ora.script(h, "if [ -e %s ]; then emit exists 1; fi\n" % util.sh(path), timeout=60).val("exists"):
+                raise StageError("%s on %s cannot be read by the Oracle user. Fix its permissions or choose manual "
+                                 "listener handling." % (path, h.host))
+            ctx.log("  %s: no listener.ora yet - creating %s" % (h.host, path))
         try:
-            new = netconf.upsert_listener(old, h.listener_name, "DGB %s" % h.db_unique_name, entries)
+            new = netconf.upsert_listener(_new_listener_ora(h) if old is None else old, h.listener_name, "DGB %s" % h.db_unique_name, entries)
         except ValueError as e:
             raise StageError("%s on %s: %s" % (path, h.host, e))
         if new != old:
@@ -271,14 +304,10 @@ def stage_network(ctx: Ctx, preview: bool = False) -> str:
             ctx.log("  %s: listener.ora updated (%s)" % (h.host, path))
         else:
             ctx.log("  %s: listener.ora already correct" % h.host)
-        o = ctx.ora.script(h, "lsnrctl reload %s 2>&1\n" % util.sh(h.listener_name),
-                           extra_home=h.effective_listener_home(), timeout=120)
-        if o.errors():
-            raise StageError("lsnrctl reload failed on %s: %s" % (h.host, "; ".join(o.errors())))
-        ctx.log("  %s: listener %s reloaded" % (h.host, h.listener_name))
+        _reload_listener(ctx, h)
 
     # verify name resolution with tnsping from both servers
-    for h in _net_hosts(prof):
+    for h in net_hosts(prof):
         for alias, _ah, _svc in aliases:
             o = ctx.ora.script(h, "tnsping %s 2>&1 | tail -3\n" % util.sh(alias), timeout=60)
             ok = "OK (" in o.raw
@@ -287,7 +316,7 @@ def stage_network(ctx: Ctx, preview: bool = False) -> str:
                 if alias == prof.stby_alias and h is P:
                     ctx.log("    (the standby listener must be running; details: %s)" % o.raw.strip().splitlines()[-1:])
                 raise StageError("tnsping %s from %s failed: %s" % (alias, h.host, o.raw.strip()[-200:]))
-    return "network configured on %d servers" % len(_net_hosts(prof))
+    return "network configured on %d servers" % len(net_hosts(prof))
 
 
 # ============================================================================ stage 3: standby prep
@@ -315,7 +344,6 @@ def need_tde_copy(prof: Profile, f: Facts) -> bool:
 
 
 def standby_prep_script(prof: Profile, f: Facts, pfile_path: str, start_instance: bool, have_pwfile: bool = False) -> str:
-    S = prof.standby
     dirs = rmangen.standby_dirs_to_create(prof, f)
     L = []
     for d in dirs:
@@ -342,7 +370,7 @@ def standby_prep_script(prof: Profile, f: Facts, pfile_path: str, start_instance
 
 def stage_standby(ctx: Ctx, preview: bool = False) -> str:
     prof = ctx.prof
-    P, S = prof.primary, prof.standby
+    S = prof.standby
     f = ctx.need_facts()
     pfile_path = "/tmp/dgb_init_%s.ora" % S.oracle_sid
     text = ("-- password file: the primary's orapw file is copied to the standby when it exists as a file in\n"
@@ -469,12 +497,12 @@ def stage_duplicate_active(ctx: Ctx, preview: bool = False) -> str:
         return text
     secret = ctx.need_secret()
     name = job_name(prof)
-    st_inst = ctx.ora.sql(S, "select 'DGB|st|'||status from v$instance;", check=False).val("st")
+    st_inst = _inst_state(ctx, S)
 
     cur = jobmod.poll(ctx.ora, Hd, name, -1)
     if cur.state == "running":
         ctx.log("A duplicate job is already running on %s - re-attaching (last %d log lines):" % (Hd.host, len(cur.lines)))
-        return _follow_duplicate(ctx, Hd, name, cur, resume=True)
+        return _follow_job(ctx, Hd, name, cur)
     if cur.state in ("done", "dead") and st_inst not in ("STARTED", ""):
         # the previous job ended and the standby was not re-prepared: report its result instead of starting over
         ctx.log("A finished duplicate job exists on %s - reading its result." % Hd.host)
@@ -497,7 +525,7 @@ def stage_duplicate_active(ctx: Ctx, preview: bool = False) -> str:
     ctx.log("  job %s %s. It keeps running if this connection drops or the application is closed; "
             "run this stage again to re-attach." % (name, r))
     first = jobmod.poll(ctx.ora, Hd, name, 0)
-    return _follow_duplicate(ctx, Hd, name, first, resume=False)
+    return _follow_job(ctx, Hd, name, first)
 
 
 ERR_RE = r"\s*((RMAN|ORA)-\d{5}|DGB-ERROR|DGB-WARN|DGB-STEP \S+ FAILED)"
@@ -507,7 +535,9 @@ def _rman_errors(lines) -> List[str]:
     return [l.strip() for l in lines if re.match(ERR_RE, l)]
 
 
-def _follow_duplicate(ctx: Ctx, Hd: HostCfg, name: str, first: "jobmod.JobState", resume: bool) -> str:
+def _follow_job(ctx: Ctx, h: HostCfg, name: str, first: "jobmod.JobState", resumable: bool = False,
+                what: str = "RMAN DUPLICATE") -> str:
+    """Show the log of a detached job until it ends and turn its result into a message or a StageError."""
     errs: List[str] = list(_rman_errors(first.lines))
     for line in first.lines:
         ctx.log("  " + line)
@@ -520,10 +550,10 @@ def _follow_duplicate(ctx: Ctx, Hd: HostCfg, name: str, first: "jobmod.JobState"
 
     try:
         if first.state == "running" or pos < first.total:
-            jobmod.follow(ctx.ora, Hd, name, pos, log, ctx.sleep)
+            jobmod.follow(ctx.ora, h, name, pos, log, ctx.sleep)
     except jobmod.JobError as e:
         raise StageError(str(e))
-    return _finish_duplicate(errs, jobmod.poll(ctx.ora, Hd, name, 10 ** 9))
+    return _finish_duplicate(errs, jobmod.poll(ctx.ora, h, name, 10 ** 9), resumable, what)
 
 
 def _finish_duplicate(errs: List[str], final: "jobmod.JobState", resumable: bool = False, what: str = "RMAN DUPLICATE") -> str:
@@ -544,8 +574,24 @@ def _finish_duplicate(errs: List[str], final: "jobmod.JobState", resumable: bool
                      "start the duplicate again." % (final.rc, "\n".join(errs[-12:]) or "(see the log above)"))
 
 
-
 # ---- restore from service / backup based methods (multi-step detached jobs)
+def build_jobs(prof: Profile) -> List[Tuple[HostCfg, str]]:
+    """(host, job name) of every detached job that the build method of the profile can start."""
+    if prof.build_method == "duplicate":
+        return [(prof.dup_host, job_name(prof))]
+    jobs = [(prof.standby, methods.jn("rs_", prof))]
+    if prof.build_method == "backup_restore":
+        jobs.insert(0, (prof.primary, methods.jn("bk_", prof)))
+        for k in range(1, int(prof.inc_rounds) + 1):
+            jobs += [(prof.primary, methods.jn("ib%d_" % k, prof)), (prof.standby, methods.jn("ir%d_" % k, prof))]
+    return jobs
+
+
+def abort_jobs(ctx: Ctx) -> List[str]:
+    """Stop every running job of this build; returns the names of the jobs that were stopped."""
+    return [name for h, name in build_jobs(ctx.prof) if jobmod.abort(ctx.ora, h, name)]
+
+
 def _inst_state(ctx: Ctx, h: HostCfg) -> str:
     return ctx.ora.sql(h, "select 'DGB|st|'||status from v$instance;", check=False).val("st")
 
@@ -564,7 +610,7 @@ def _run_steps(ctx: Ctx, h: HostCfg, name: str, steps, on_standby: bool) -> None
     cur = jobmod.poll(ctx.ora, h, name, -1)
     if cur.state == "running":
         ctx.log("Job %s is already running on %s - re-attaching (last %d log lines):" % (name, h.host, len(cur.lines)))
-        _follow_duplicate_steps(ctx, h, name, cur)
+        _follow_job(ctx, h, name, cur, resumable=True, what="job " + name)
         return
     reset = True
     if cur.steps:
@@ -585,26 +631,7 @@ def _run_steps(ctx: Ctx, h: HostCfg, name: str, steps, on_standby: bool) -> None
     ctx.log("  job %s %s on %s. It keeps running if this connection drops or the application is closed; run this "
             "stage again to re-attach." % (name, r, h.host))
     first = jobmod.poll(ctx.ora, h, name, 0)
-    _follow_duplicate_steps(ctx, h, name, first)
-
-
-def _follow_duplicate_steps(ctx: Ctx, h: HostCfg, name: str, first: "jobmod.JobState") -> None:
-    errs: List[str] = list(_rman_errors(first.lines))
-    for line in first.lines:
-        ctx.log("  " + line)
-    pos = first.start + len(first.lines)
-
-    def log(line: str) -> None:
-        if re.match(ERR_RE, line):
-            errs.append(line.strip())
-        ctx.log(line)
-
-    try:
-        if first.state == "running" or pos < first.total:
-            jobmod.follow(ctx.ora, h, name, pos, log, ctx.sleep)
-    except jobmod.JobError as e:
-        raise StageError(str(e))
-    _finish_duplicate(errs, jobmod.poll(ctx.ora, h, name, 10 ** 9), resumable=True, what="job " + name)
+    _follow_job(ctx, h, name, first, resumable=True, what="job " + name)
 
 
 def _check_standby_for_restore(ctx: Ctx) -> None:
@@ -661,7 +688,6 @@ def _stage_dir_check(ctx: Ctx) -> None:
 def stage_backup_restore(ctx: Ctx, preview: bool = False) -> str:
     prof = ctx.prof
     P, S = prof.primary, prof.standby
-    f = ctx.need_facts()
     files = _list_files(ctx)
     p1 = methods.primary_backup_steps(prof)
     p2 = methods.standby_restore_steps(prof, files)
@@ -706,6 +732,15 @@ def standby_srl_spec(prof: Profile, f: Facts) -> Callable[[int, int], str]:
     return lambda t, g: "('%s/srl%d_%d.log')" % (d, t, g)
 
 
+def clear_copied_destinations(params: Dict[str, str]) -> List[str]:
+    """Redo transport destinations that came with the primary's spfile (it already ships redo to another standby).
+    The broker refuses to add a member that has one (ORA-16698) and creates the destinations it needs itself."""
+    if params.get("dg_broker_start", "").upper() == "TRUE":
+        return []                                   # already managed by the broker
+    return ["alter system set %s='' scope=both;" % n for n, v in sorted(params.items())
+            if re.match(r"log_archive_dest_\d+$", n) and re.search(r"\bservice\s*=", v, re.I)]
+
+
 def stage_post(ctx: Ctx, preview: bool = False) -> str:
     prof = ctx.prof
     S = prof.standby
@@ -716,19 +751,21 @@ def stage_post(ctx: Ctx, preview: bool = False) -> str:
         return "-- on %s as SYSDBA\n%s\n" % (S.host, "\n".join(stm + extra + ["alter system set dg_broker_start=TRUE scope=both;"]))
     o = ctx.ora.sql(S, """
 select 'DGB|s|'||database_role||'|'||open_mode||'|'||flashback_on from v$database;
-select 'DGB|srl|'||thread#||'|'||count(*)||'|'||max(bytes) from v$standby_log group by thread#;
+select 'DGB|srl|'||thread#||'|'||count(*)||'|'||max(bytes) from v$standby_log group by thread#, bytes;
 select 'DGB|maxgrp|'||nvl(max(g),0) from (select group# g from v$log union all select group# from v$standby_log);
+select 'DGB|sparam|'||name||'|'||value from v$parameter where name='dg_broker_start' or (name like 'log_archive_dest%' and lower(value) like '%service%');
 """)
     r = o.first("s")
     if not r or r[0] != "PHYSICAL STANDBY":
         raise StageError("the standby database role is %s, expected PHYSICAL STANDBY - did the duplicate finish?" % (r[0] if r else "unknown"))
-    have = {int(x[0]): (int(x[1]), int(x[2])) for x in o.all("srl") if len(x) >= 3}
+    have = factsmod.usable_srls(o.all("srl"), f.redo)
     maxgrp = int(o.val("maxgrp", "0") or 0)
     st: List[str] = []
     if prof.create_srl:
         st += srl_statements(f.redo, have, maxgrp, standby_srl_spec(prof, f))
     if prof.flashback_standby and r[2] == "NO":
         st.append("alter database flashback on;")
+    st += clear_copied_destinations({x[0]: "|".join(x[1:]) for x in o.all("sparam")})
     st.append("alter system set dg_broker_start=TRUE scope=both;")
     for s in st:
         ctx.log("  " + s)
@@ -797,13 +834,13 @@ def stage_broker(ctx: Ctx, preview: bool = False) -> str:
         _check_dgmgrl(dg(props), "set LogXptMode")
 
     status = ""
-    for i in range(20):
+    for wait in (5, 10, 15, 20) + (30,) * 18:        # 10 minutes; short waits first, most configurations settle quickly
         o = dg(["show configuration;"])
         status, _members = broker_status(o.raw)
         ctx.log("  configuration status: %s" % (status or "unknown"))
         if status == "SUCCESS":
             break
-        ctx.sleep(30)
+        ctx.sleep(wait)
     if status != "SUCCESS":
         raise StageError("broker configuration did not reach SUCCESS in 10 minutes (last status %s).\n%s"
                          % (status or "unknown", o.raw[-800:]))
@@ -857,9 +894,9 @@ def stage_verify(ctx: Ctx, preview: bool = False) -> str:
                 stop_on_error=True)
     ctx.log("  3 log switches done on the primary")
     last = ""
-    for i in range(18):
-        pm = ctx.ora.sql(P, "select 'DGB|max|'||thread#||'|'||max(sequence#) from v$archived_log where dest_id=1 and standby_dest='NO' group by thread#;", check=False)
-        sm = ctx.ora.sql(S, "select 'DGB|app|'||thread#||'|'||max(sequence#) from v$archived_log where applied='YES' group by thread#;", check=False)
+    for wait in (5,) * 6 + (10,) * 15:               # 3 minutes
+        pm, sm = util.in_parallel(lambda: ctx.ora.sql(P, factsmod.MAX_ARCHIVED_SQL % "max", check=False),
+                                  lambda: ctx.ora.sql(S, factsmod.MAX_APPLIED_SQL, check=False))
         pmax = {int(r[0]): int(r[1]) for r in pm.all("max") if len(r) >= 2}
         sapp = {int(r[0]): int(r[1]) for r in sm.all("app") if len(r) >= 2}
         lag = {t: pmax[t] - sapp.get(t, 0) for t in pmax}
@@ -868,7 +905,7 @@ def stage_verify(ctx: Ctx, preview: bool = False) -> str:
             ctx.log("  " + last)
             break
         ctx.log("  waiting for apply: " + last)
-        ctx.sleep(10)
+        ctx.sleep(wait)
     else:
         raise StageError("redo is not being applied on the standby after 3 minutes (%s). Check 'show database' in DGMGRL and the standby alert log." % last)
     ds = ctx.ora.sql(S, "select 'DGB|dg|'||name||'|'||value from v$dataguard_stats where name in ('transport lag','apply lag');", check=False)
@@ -890,6 +927,10 @@ def stage_adg(ctx: Ctx, preview: bool = False) -> str:
     if preview:
         return text
     secret = ctx.need_secret()
+    mode = (ctx.ora.sql(S, "select 'DGB|s|'||database_role||'|'||open_mode from v$database;", check=False).first("s")
+            or ["", ""])[1]
+    if mode.startswith("READ ONLY WITH APPLY"):
+        return "standby is already open read only with apply on"
     if not ctx.confirm("Active Data Guard licence",
                        "Opening the standby read-only while it applies redo (real-time query) requires the Oracle "
                        "Active Data Guard option licence.\n\nContinue?"):
@@ -900,8 +941,18 @@ def stage_adg(ctx: Ctx, preview: bool = False) -> str:
         return ctx.ora.script(P, dgmgrl_script(prof.prim_alias, commands), secret=secret, timeout=300)
 
     _check_dgmgrl(dg(cmds), "apply-off")
-    ctx.ora.sql(S, sql, check=True)
-    _check_dgmgrl(dg(["edit database '%s' set state='apply-on';" % S.db_unique_name]), "apply-on")
+    apply_on = "edit database '%s' set state='apply-on';" % S.db_unique_name
+    todo = [] if mode == "READ ONLY" else ["alter database open read only;"]      # READ ONLY: open, apply was off
+    if f.cdb:
+        todo.append("alter pluggable database all open;")
+    try:
+        if todo:
+            ctx.ora.sql(S, "\n".join(todo))
+    except Exception:
+        ctx.log("  opening failed - switching Redo Apply on again")
+        _check_dgmgrl(dg([apply_on]), "apply-on")          # never leave the standby without Redo Apply
+        raise
+    _check_dgmgrl(dg([apply_on]), "apply-on")
     return "standby is open read only with apply on"
 
 

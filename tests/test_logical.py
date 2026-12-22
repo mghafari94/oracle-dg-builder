@@ -4,7 +4,6 @@ import os
 
 import pytest
 
-from dgb import logical, protection
 from dgb.logical import (LSTAGES, logical_status, readiness, run_lstage, set_apply, blocked)
 from dgb.workflow import Ctx, StageError, run_stage
 from dgb.remote import OraError
@@ -88,7 +87,6 @@ def convert_all(env):
 
 
 def test_full_conversion(built):
-    ctx = built["ctx"]
     convert_all(built)
     s = state_of(built["stby"])
     assert s["db"]["role"] == "LOGICAL STANDBY" and s["db"]["name"] == "STBYL" and s["db"]["open_mode"] == "READ WRITE"

@@ -4,8 +4,7 @@ import os
 
 import pytest
 
-from dgb import prechecks, rmangen, versions, workflow
-from dgb import facts as factsmod
+from dgb import prechecks, versions, workflow
 from dgb.workflow import run_stage, preview_stage
 from conftest import state_of
 from test_flow import mkctx

@@ -15,14 +15,28 @@ SID = os.environ.get("ORACLE_SID", "X")
 STATE = os.path.join(OH, "fake_state.json")
 
 
+_loaded = ""
+
+
 def load():
+    global _loaded
     with open(STATE) as f:
-        return json.load(f)
+        s = json.load(f)
+    _loaded = json.dumps(s, sort_keys=True)
+    return s
+
+
+def write_state(path, s):
+    """Atomic: DG Builder reads both servers at the same time."""
+    tmp = "%s.%d" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(s, f, indent=1)
+    os.replace(tmp, path)
 
 
 def save(s):
-    with open(STATE, "w") as f:
-        json.dump(s, f, indent=1)
+    if json.dumps(s, sort_keys=True) != _loaded:       # a session that only reads must not overwrite a parallel change
+        write_state(STATE, s)
 
 
 def out(line):
@@ -30,7 +44,8 @@ def out(line):
 
 
 def peer():
-    p = load().get("peer")
+    with open(STATE) as f:
+        p = json.load(f).get("peer")
     if p and os.path.exists(os.path.join(p, "fake_state.json")):
         with open(os.path.join(p, "fake_state.json")) as f:
             return json.load(f)
@@ -144,8 +159,14 @@ def select(st, state):
     elif k == "dg":
         out("DGB|dg|transport lag|+00 00:00:00")
         out("DGB|dg|apply lag|+00 00:00:01")
-    elif k == "mrp":
-        out("DGB|mrp|MRP0|APPLYING_LOG|1|%d" % state["seq"])
+    elif k == "mrp" and state.get("no_managed_standby") or k == "mrpn" and "v$managed_standby" in st and state.get("no_managed_standby"):
+        out("ORA-00942: table or view does not exist")
+    elif k in ("mrp", "mrp2"):
+        out("DGB|%s|MRP0|APPLYING_LOG|1|%d" % (k, state["seq"]))
+    elif k == "sparam":
+        for n, v in state["params"].items():
+            if n == "dg_broker_start" or n.startswith("log_archive_dest") and "service" in v.lower():
+                out("DGB|sparam|%s|%s" % (n, v))
     elif k == "gap":
         out("DGB|gap|0")
     elif k == "pwok":
@@ -250,6 +271,8 @@ def command(st, state):
             state.setdefault("srl_groups", []).append(int(m.group(2)))
     elif low == "alter system archive log current":
         state["seq"] += 1
+    elif low == "alter database open read only" and state.get("open_fails"):
+        out("ORA-10458: standby database requires recovery")
     elif low == "alter database open read only":
         state["db"]["open_mode"] = "READ ONLY WITH APPLY"
     elif low == "alter pluggable database all open":
@@ -359,9 +382,12 @@ def rman():
     pst["instance"]["status"] = "MOUNTED"
     sets = dict(re.findall(r"set (\w+)='(.*?)'(?=\s|$)", cmd))
     pst["params"].update({k: v for k, v in sets.items()})
+    # SPFILE copies every parameter that is not SET, also redo transport to an existing standby
+    for k, v in state["params"].items():
+        if k.startswith("log_archive_dest_"):
+            pst["params"].setdefault(k, v)
     pst["params"].setdefault("spfile", "+DATA/%s/spfile.ora" % sets.get("db_unique_name", "stby"))
-    with open(os.path.join(state["peer"], "fake_state.json"), "w") as f:
-        json.dump(pst, f, indent=1)
+    write_state(os.path.join(state["peer"], "fake_state.json"), pst)
     out("Starting Duplicate Db")
     out("Finished Duplicate Db at 2026-12-17")
 
@@ -521,6 +547,9 @@ def dgmgrl():
             if not mm:
                 out("DGM-16000: bad add database (fake)")
                 continue
+            if any(k.startswith("log_archive_dest_") and "service" in v.lower() for k, v in peer().get("params", {}).items()):
+                out("Error: ORA-16698: member has a LOG_ARCHIVE_DEST_n parameter with SERVICE attribute set\n\nFailed.")
+                continue
             br["members"].append([mm.group(1), "Physical standby database"])
             state["params"]["log_archive_dest_2"] = "service=%s async valid_for=(online_logfile,primary_role) db_unique_name=%s" % (mm.group(2), mm.group(1))
             state["peer_unique"] = mm.group(1)
@@ -532,6 +561,9 @@ def dgmgrl():
             mm = re.match(r"edit database '(\w+)' set property logxptmode='(\w+)'", low)
             if mm:
                 br.setdefault("xpt", {})[mm.group(1)] = mm.group(2)
+            mm = re.match(r"edit database '(\w+)' set state='apply-(on|off)'", low)
+            if mm:
+                br["apply"] = mm.group(2)
             out("Property \"logxptmode\" updated")
         elif low.startswith("show database") and "logxptmode" in low:
             mm = re.match(r"show database '(\w+)' 'logxptmode'", low)
@@ -569,7 +601,8 @@ def dgmgrl():
             n = re.search(r"'(\w+)'", low).group(1)
             out("Failover succeeded, new primary is \"%s\"" % n)
         elif low.startswith("reinstate database"):
-            out("Reinstatement of database succeeded\nReinstate succeeded")
+            n = re.search(r"'(\w+)'", line).group(1)          # the text of the real DGMGRL (Data Guard Broker guide)
+            out("Reinstating database \"%s\", please wait...\nReinstatement of database \"%s\" succeeded" % (n, n))
         elif low.startswith("show database"):
             out("Database - stby\n\n  Role:               PHYSICAL STANDBY\n  Intended State:     APPLY-ON\n  Transport Lag:      0 seconds\n  Apply Lag:          0 seconds\n\nDatabase Status:\nSUCCESS")
         elif low.startswith("validate database"):
@@ -607,7 +640,14 @@ def main():
     elif tool == "orapwd":
         orapwd()
     elif tool == "lsnrctl":
-        out("The command completed successfully")
+        s = load()
+        if s.get("lsnr_down") and sys.argv[1] == "start":
+            s["lsnr_down"] = False
+            save(s)
+        if s.get("lsnr_down"):
+            out("TNS-12541: TNS:no listener\n TNS-12560: TNS:protocol adapter error")
+        else:
+            out("The command completed successfully")
     elif tool == "tnsping":
         out("Used TNSNAMES adapter to resolve the alias\nAttempting to contact (...)\nOK (10 msec)")
     elif tool == "asmcmd":

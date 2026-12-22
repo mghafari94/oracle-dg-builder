@@ -17,7 +17,7 @@ not stop RMAN, and running the stage again re-attaches to the running job.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, List, Optional
 
 from . import util
@@ -38,16 +38,10 @@ class JobState:
     state: str = "none"          # none | running | done | dead
     rc: Optional[int] = None
     finished_marker: bool = False
-    steps: List[str] = None      # ids of finished steps (state/*.done)
-    lines: List[str] = None      # new complete log lines
+    steps: List[str] = field(default_factory=list)      # ids of finished steps (state/*.done)
+    lines: List[str] = field(default_factory=list)      # new complete log lines
     start: int = 0               # first line number of `lines` (0-based)
     total: int = 0
-
-    def __post_init__(self):
-        if self.lines is None:
-            self.lines = []
-        if self.steps is None:
-            self.steps = []
 
 
 def _check_name(name: str) -> str:
@@ -175,12 +169,13 @@ def follow(ora: Ora, h: HostCfg, name: str, start: int, log: Callable[[str], Non
     pos = start
     lost = 0.0
     fails = 0
+    wait_running = min(5.0, interval)      # look often at first: a small database is copied in a minute
     while True:
         try:
             st = poll(ora, h, name, pos)
         except Cancelled:
             log("Cancelled in the application. The RMAN job keeps running on %s - run this stage again to "
-                "re-attach, or use 'Abort job' to stop it." % h.host)
+                "re-attach, or use 'Abort build job' to stop it." % h.host)
             raise
         except TransportError as e:
             fails += 1
@@ -204,7 +199,8 @@ def follow(ora: Ora, h: HostCfg, name: str, start: int, log: Callable[[str], Non
             if pos < st.total:      # drain the rest of the log
                 continue
             return st
-        sleep(interval)
+        sleep(wait_running)
+        wait_running = min(interval, wait_running * 1.5)
 
 
 # ----------------------------------------------------------------------------- multi-step jobs

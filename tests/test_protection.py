@@ -4,7 +4,6 @@ import os
 
 import pytest
 
-from dgb import protection
 from dgb.models import HostCfg, Profile
 from dgb.protection import ProtState, make_plan, apply_mode, read_state, plan_text
 from dgb.workflow import Ctx, StageError, run_stage
