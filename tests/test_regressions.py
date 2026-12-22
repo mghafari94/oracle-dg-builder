@@ -133,6 +133,7 @@ def window(tmp_path, monkeypatch):
     monkeypatch.setattr(gui, "QSettings", lambda *a: QSettings(str(tmp_path / "settings.ini"), QSettings.IniFormat))
     for name in ("information", "warning", "critical"):
         monkeypatch.setattr(QMessageBox, name, lambda *a, **k: QMessageBox.Ok)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.No)
     w = gui.MainWindow(transport_factory=lambda *a: None)
     w.show()
     yield w

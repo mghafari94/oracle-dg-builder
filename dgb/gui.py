@@ -1,6 +1,7 @@
 """PySide6 desktop application (Windows).  Colours and styles live in theme.py."""
 from __future__ import annotations
 
+import json
 import os
 import sys
 import threading
@@ -13,7 +14,7 @@ from PySide6.QtCore import QObject, QRectF, QSettings, QSize, QThread, QTimer, Q
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QKeySequence, QPainter, QPixmap, QBrush, QShortcut
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
                                QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
-                               QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox,
+                               QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox,
                                QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
 from . import __version__, detect, icons, logical, monitor, prechecks, protection, util, workflow
@@ -21,6 +22,7 @@ from .models import Profile, validate
 from .forms import ADVANCED, FIELD_TIPS, HOST_FIELDS, PROFILE_FIELDS, FormBlock, NoWheelComboBox
 from .job import JobError
 from .remote import Ora, OraError
+from .progress import Progress
 from .theme import COLORS, ThemeController, stylesheet
 from .transport import Cancelled, SshTransport, Transport, TransportError
 
@@ -90,6 +92,8 @@ class Bridge(QObject):
     ask = Signal(str, str, object)
     hostkey = Signal(str, str, object)
     state = Signal(str, str)
+    progress = Signal(object)
+    job = Signal(str, str, str)
 
     def __init__(self):
         super().__init__()
@@ -158,7 +162,7 @@ class TextDialog(QDialog):
 class MainWindow(QMainWindow):
     def __init__(self, transport_factory: Optional[Callable[[Dict, "Bridge"], Transport]] = None):
         super().__init__()
-        self.setWindowTitle("DG Builder - Oracle Data Guard standby builder   v%s" % __version__)
+        self._set_title()
         self.setWindowIcon(make_icon())
         self.resize(1240, 880)
         self.setMinimumSize(1000, 700)
@@ -174,8 +178,11 @@ class MainWindow(QMainWindow):
         self.bridge.ask.connect(self._on_ask)
         self.bridge.hostkey.connect(self._on_hostkey)
         self.bridge.state.connect(self._set_stage_state)
+        self.bridge.progress.connect(self._show_progress)
+        self.bridge.job.connect(self._on_job)
         self._transport_factory = transport_factory or self._ssh_factory
-        self.sleep_fn: Callable[[float], None] = time.sleep
+        self.sleep_fn: Optional[Callable[[float], None]] = None        # None = the transport's cancellable wait
+        self._close_when_done = False
         self.logfile = os.path.join(app_dir(), "dgbuilder-%s.log" % time.strftime("%Y%m%d"))
         self._log_stream = None
         self._task_secrets = ()
@@ -189,6 +196,7 @@ class MainWindow(QMainWindow):
             self._open_profile(self.prof_path, quiet=True)
         else:
             self._load_profile_to_ui()
+        self._show_remembered_job()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._auto_refresh)
 
@@ -294,6 +302,7 @@ class MainWindow(QMainWindow):
         self.ssh_toggle.toggled.connect(_ssh_toggled)
         _ssh_toggled(False)
         bl.addWidget(creds)
+        bl.addWidget(self._build_job_panel())
 
         split = QSplitter(Qt.Vertical)
         bl.addWidget(split, 1)
@@ -1052,10 +1061,147 @@ class MainWindow(QMainWindow):
             self.transport.passwords = pw  # type: ignore[attr-defined]
         self.transport.reset_cancel()
         ora = Ora(self.transport, self._log)
-        ctx = workflow.Ctx(prof=prof, ora=ora, tr=self.transport, secret=self.sys_pw.text(), log=self._log,
-                           confirm=self.bridge.confirm, facts=None,
-                           sleep=self.sleep_fn)
-        return ctx
+        return workflow.Ctx(prof=prof, ora=ora, tr=self.transport, secret=self.sys_pw.text(), log=self._log,
+                            confirm=self.bridge.confirm, sleep=self.sleep_fn or self.transport.sleep,
+                            on_progress=self.bridge.progress.emit, on_job=self.bridge.job.emit)
+
+    # ---- the detached RMAN job: progress, and finding it again after a restart -----------
+    def _build_job_panel(self) -> QFrame:
+        self.job_panel = QFrame()
+        self.job_panel.setObjectName("creds")
+        v = QVBoxLayout(self.job_panel)
+        v.setContentsMargins(12, 8, 12, 10)
+        v.setSpacing(6)
+        row = QHBoxLayout()
+        self.job_text = QLabel("")
+        self.job_text.setWordWrap(True)
+        self.btn_reconnect = QPushButton("Reconnect and continue")
+        self.btn_reconnect.setObjectName("primary")
+        self.btn_reconnect.setToolTip("Follows the RMAN job on the server, then runs stages 5 to 7. Never starts a new copy.")
+        self.btn_reconnect.clicked.connect(self._reconnect)
+        self.btn_forget = QPushButton("Dismiss")
+        self.btn_forget.setToolTip("Hides this reminder. The job on the server is not touched.")
+        self.btn_forget.clicked.connect(self._forget_job)
+        row.addWidget(self.job_text, 1)
+        row.addWidget(self.btn_reconnect)
+        row.addWidget(self.btn_forget)
+        v.addLayout(row)
+        self.job_bar = QProgressBar()
+        self.job_bar.setObjectName("job_bar")
+        self.job_bar.setTextVisible(False)
+        self.job_bar.setAccessibleName("Progress of the database copy")
+        v.addWidget(self.job_bar)
+        self.job_panel.hide()
+        return self.job_panel
+
+    def _remembered_job(self) -> Dict:
+        try:
+            note = json.loads(self.settings.value("active_build", "") or "{}")
+            return note if isinstance(note, dict) and note.get("job") else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def _on_job(self, host: str, name: str, state: str) -> None:
+        """A job was started, finished or failed: remember it (no passwords), so that a restarted DG Builder can offer it."""
+        if state == "failed":
+            self._forget_job()
+            return
+        old = self._remembered_job()
+        started = old.get("started") if old.get("job") == name else None
+        self.settings.setValue("active_build", json.dumps({
+            "host": host, "job": name, "state": state, "started": started or time.strftime("%Y-%m-%d %H:%M"),
+            "profile": self.prof.to_json(), "path": self.prof_path}))
+        self.settings.sync()
+        if state == "running":
+            self._show_progress(Progress(name, phase="running on %s" % host))
+
+    def _forget_job(self) -> None:
+        self.settings.remove("active_build")
+        self.job_panel.hide()
+        self._set_title()
+        self.set_tile_status("build", "")
+
+    def _set_title(self, prefix: str = "") -> None:
+        self.setWindowTitle(prefix + "DG Builder - Oracle Data Guard standby builder   v%s" % __version__)
+
+    def _show_remembered_job(self) -> None:
+        note = self._remembered_job()
+        if not note:
+            self.job_panel.hide()
+            return
+        what = ("The database copy (job %s, started %s) runs on %s and does not need DG Builder to stay open."
+                if note.get("state") == "running" else
+                "The database copy (job %s, started %s) on %s has finished; the last build stages are still open.")
+        self.job_text.setText(what % (note["job"], note.get("started", "?"), note.get("host", "?"))
+                              + " Enter the passwords, then reconnect.")
+        self.job_bar.hide()
+        self.set_tile_status("build", "On the server" if note.get("state") == "running" else "Unfinished")
+        self.btn_reconnect.show()
+        self.btn_forget.show()
+        self.job_panel.show()
+        self._set_title()
+
+    def _show_progress(self, p: Progress) -> None:
+        self.job_text.setText(p.text())
+        self.job_bar.setRange(0, 100 if p.percent >= 0 else 0)          # 0..0 = busy, percentage not known yet
+        self.job_bar.setValue(max(0, p.percent))
+        self.job_bar.show()
+        self.btn_reconnect.hide()
+        self.btn_forget.hide()
+        self.job_panel.show()
+        percent = "%d%%" % p.percent if p.percent >= 0 else ""
+        self.set_tile_status("build", percent)
+        self._set_title(percent + "  " if percent and p.percent < 100 else "")
+
+    def _reconnect(self) -> None:
+        note = self._remembered_job()
+        try:
+            prof = Profile.from_json(note.get("profile", "{}"))
+        except ValueError:
+            prof = self.prof
+        current = self._store_ui_to_profile()
+        if prof.primary.host and [(h.host, n) for h, n in workflow.build_jobs(prof)] != [
+                (h.host, n) for h, n in workflow.build_jobs(current)]:
+            self.prof, self.prof_path = prof, note.get("path") or ""       # another profile is open: go back to that build
+            self._load_profile_to_ui()
+            self._log("Loaded the profile of job %s" % note["job"])
+        if not self._need_valid():
+            return
+        hosts = [(self.prof.primary, self.pri_pw), (self.prof.standby, self.stb_pw)]
+        if self.prof.use_source:
+            hosts.append((self.prof.source, self.src_pw))
+        if any(h.auth == "password" and not e.text() for h, e in hosts) or not self.sys_pw.text():
+            self.ssh_toggle.setChecked(True)
+            QMessageBox.information(self, "Reconnect", "Enter the SYS password and the SSH passwords at the top. "
+                                    "They are never saved, so they are needed again after a restart.")
+            return
+        ctx = self._make_ctx()
+        ctx.attach_only = True
+        self._log("=== Reconnect to job %s ===" % note.get("job", workflow.job_name(ctx.prof)))
+        ids = ["duplicate", "post", "broker", "verify"] + (["adg"] if ctx.prof.adg_open else [])
+
+        def work():
+            workflow.require_job(ctx)
+            self._run_stages(ctx, ids)
+
+        def done(_res):
+            QMessageBox.information(self, "Build", "The build is finished.\nOpen the Monitor tab to watch the standby.")
+
+        self.tabs.setCurrentIndex(2)
+        self._start(work, done)
+
+    def _run_stages(self, ctx: workflow.Ctx, ids: List[str]) -> None:
+        """Runs in the worker thread."""
+        for sid in ids:
+            self._log("=== %s ===" % workflow.stage_by_id(sid).title)
+            self.bridge.state.emit(sid, "running")
+            try:
+                msg = workflow.run_stage(ctx, sid)
+            except Exception:
+                self.bridge.state.emit(sid, "failed")
+                raise
+            self.bridge.state.emit(sid, "done")
+            self._log("OK: %s" % msg)
 
     def _busy(self, on: bool, buttons_only: bool = False) -> None:
         if on:
@@ -1092,6 +1238,11 @@ class MainWindow(QMainWindow):
         self.task = None
         self._busy(False)
         on_done, on_fail = self._callbacks
+        self._show_remembered_job()                 # not finished (cancelled, or stages left): offer to continue
+        if self._close_when_done:
+            task.deleteLater()
+            self.close()
+            return
         try:
             if task.error is None:
                 on_done(task.result)
@@ -1125,7 +1276,12 @@ class MainWindow(QMainWindow):
         ctx = self._make_ctx()
 
         self._start(lambda: workflow.abort_jobs(ctx),
-                    lambda names: self._log("Stopped: %s" % ", ".join(names) if names else "No build job is running"))
+                    self._aborted)
+
+    def _aborted(self, names: List[str]) -> None:
+        self._log("Stopped: %s" % ", ".join(names) if names else "No build job is running")
+        if names:
+            self._forget_job()
 
     def _need_valid(self) -> bool:
         errs = validate(self._store_ui_to_profile())
@@ -1248,6 +1404,8 @@ class MainWindow(QMainWindow):
 
     def _set_stage_state(self, sid: str, state: str) -> None:
         self.stage_status[sid] = state
+        if sid == "verify" and state == "done":
+            self._forget_job()                      # redo is applied: there is nothing left to come back to
         for i, st in enumerate(workflow.STAGES):
             if st.id == sid:
                 it = self.stage_table.item(i, 0)
@@ -1316,17 +1474,7 @@ class MainWindow(QMainWindow):
                 raise workflow.StageError("Pre-flight blocked the build: " + "; ".join(
                     c.title + ": " + c.detail for c in rep.checks if c.level == "FAIL"))
             ctx.facts = rep.facts
-            for sid in ids:
-                self.bridge.log.emit("=== %s ===" % workflow.stage_by_id(sid).title)
-                self._set_state_threadsafe(sid, "running")
-                try:
-                    msg = workflow.run_stage(ctx, sid)
-                except Exception:
-                    self._set_state_threadsafe(sid, "failed")
-                    raise
-                self._set_state_threadsafe(sid, "done")
-                self._log("OK: %s" % msg)
-            return "all stages finished"
+            self._run_stages(ctx, ids)
 
         def show_report() -> None:
             if reports:
@@ -1343,9 +1491,6 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Build", msg[:1800])
 
         self._start(work, done, fail)
-
-    def _set_state_threadsafe(self, sid: str, state: str) -> None:
-        self.bridge.state.emit(sid, state)
 
     # ---- monitor ----------------------------------------------------------------
     def _logical_guard(self) -> bool:
@@ -1485,7 +1630,7 @@ class MainWindow(QMainWindow):
         self._log("=== Protection mode -> %s ===" % target)
 
         def work():
-            return protection.apply_mode(ctx.ora, ctx.prof, ctx.secret, target, self._log, sleep=self.sleep_fn, xpt=xpt)
+            return protection.apply_mode(ctx.ora, ctx.prof, ctx.secret, target, self._log, sleep=ctx.sleep, xpt=xpt)
 
         def done(st):
             self._show_prot_state(st)
@@ -1587,9 +1732,19 @@ class MainWindow(QMainWindow):
             self._set_lstate(sid, state)
 
     def closeEvent(self, e) -> None:  # noqa: N802
-        if self.task is not None:
+        if self.task is not None and not self._close_when_done:
+            copying = self.job_panel.isVisible() and self._remembered_job().get("state") == "running"
+            text = ("The database copy keeps running on the server. Open DG Builder again to see its progress and to "
+                    "finish the last stages." if copying else
+                    "A task is still running and will be cancelled. Commands already sent to a server may still finish.")
+            if QMessageBox.question(self, "Close DG Builder", text + "\n\nClose now?", QMessageBox.Yes | QMessageBox.No,
+                                    QMessageBox.No) != QMessageBox.Yes:
+                e.ignore()
+                return
+        if self.task is not None:                   # asked for the answer above; the task may have ended meanwhile
+            self._close_when_done = True
             self._cancel()
-            self.statusBar().showMessage("Cancelling local work. Wait for it to finish, then close again; detached jobs continue.")
+            self.statusBar().showMessage("Closing as soon as the current step ends ...")
             e.ignore()
             return
         self.timer.stop()

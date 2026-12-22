@@ -165,9 +165,13 @@ Honest summary: no tool can guarantee that a build of 100+ TB succeeds. What thi
   `$HOME/dgb_jobs/` of the OS user that runs RMAN (override with the variable `DGB_JOB_BASE`). A dropped SSH
   connection, a sleeping PC or a closed application does **not** stop RMAN. The application only polls the job.
 - **Polling reconnects by itself** (back-off, up to about 2 hours of consecutive failures). The job is not affected.
-- **Re-attach:** run stage 4 again at any time (also after restarting the application). If the job is still running
-  the application re-attaches and shows the last 100 log lines and then follows the log. If the job has finished,
-  stage 4 reports its result.
+- **Progress:** a bar on every page (and the window title) shows percent, copied size and the estimated time left. The
+  numbers come from the RMAN rows in `V$SESSION_LONGOPS` and the datafile sizes, so they are estimates; 100% appears only
+  when RMAN has finished. While the copy is done and archived redo is applied, the bar stays at 99%.
+- **Closing the application:** the copy goes on. The next start shows a reminder with the job, server and start time.
+  Enter the passwords (they are never saved) and press **Reconnect and continue**: DG Builder follows the same job and then
+  runs stages 5 to 7. It never starts a second copy. These last stages wait until the application is open again.
+- **Re-attach by hand:** running stage 4 again does the same for the copy. If the job has finished, it reports the result.
 - **Cancel** in the application does not stop the job. Use **Abort build job** to stop it on the server.
 - **The SYS password** is handed to the job through a private fifo (mode 600). It is read once into a shell variable
   that is not exported, and it is never in a file, in argv or in the environment. `run.sh` contains no secret.

@@ -163,6 +163,11 @@ def select(st, state):
         out("ORA-00942: table or view does not exist")
     elif k in ("mrp", "mrp2"):
         out("DGB|%s|MRP0|APPLYING_LOG|1|%d" % (k, state["seq"]))
+    elif k == "lo":
+        if inst["status"] == "DOWN":
+            out("ORA-01034: ORACLE not available")
+        else:
+            out("DGB|lo|%d" % state.get("longops_blocks", 0))
     elif k == "sparam":
         for n, v in state["params"].items():
             if n == "dg_broker_start" or n.startswith("log_archive_dest") and "service" in v.lower():

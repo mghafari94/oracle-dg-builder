@@ -82,6 +82,8 @@ def _custom(c):
     QPushButton#nav:focus { border: 2px solid %(accent)s; padding: 7px 13px; }
     QPushButton#nav:checked { background: %(rail_sel)s; color: %(text)s; font-weight: 600; border-left: 3px solid %(accent)s; }
     QLabel#railhead { color: %(muted)s; font-size: 8pt; font-weight: 600; padding: 8px 14px 2px; }
+    QProgressBar#job_bar { background: %(line)s; border: none; border-radius: 4px; min-height: 8px; max-height: 8px; }
+    QProgressBar#job_bar::chunk { background: %(accent)s; border-radius: 4px; }
     QFrame#creds { background: %(card)s; border: 1px solid %(line)s; border-radius: 8px; }
     QTabWidget::pane { border: none; background: transparent; }
     QPlainTextEdit#log { background: %(log)s; color: %(log_text)s; border: none; border-radius: 8px; padding: 10px; }

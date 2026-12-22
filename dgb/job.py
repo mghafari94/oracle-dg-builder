@@ -9,6 +9,7 @@ Its directory is ``$DGB_JOB_BASE`` (default ``$HOME/dgb_jobs``) ``/<name>/`` wit
     pid      PID of run.sh
     log      RMAN output
     rc       exit code of RMAN; written last, atomically (rename)
+    plan     one line "<step> <bytes>" per step, for the progress display
 
 The password therefore never appears in argv, in the environment of any process, or in a file.
 The application only polls the job directory; a lost connection or a closed application does
@@ -18,7 +19,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Sequence, Tuple
 
 from . import util
 from .models import HostCfg
@@ -40,6 +41,9 @@ class JobState:
     finished_marker: bool = False
     steps: List[str] = field(default_factory=list)      # ids of finished steps (state/*.done)
     lines: List[str] = field(default_factory=list)      # new complete log lines
+    plan: List[Tuple[str, int]] = field(default_factory=list)      # (step id, bytes to copy); empty for old jobs
+    age: int = 0                 # seconds since the current step started
+    recovering: bool = False     # DUPLICATE has copied the files and applies archived redo
     start: int = 0               # first line number of `lines` (0-based)
     total: int = 0
 
@@ -77,7 +81,8 @@ def run_script_text(h: HostCfg, name: str, target_alias: str, aux_alias: str, rm
             + 'echo "$rc" > "$JOB/rc.tmp" && mv "$JOB/rc.tmp" "$JOB/rc"\n')
 
 
-def launch_script(name: str, run_sh: str, fresh: bool, reset: bool = False) -> str:
+def launch_script(name: str, run_sh: str, fresh: bool, reset: bool = False,
+                  plan: Sequence[Tuple[str, int]] = ()) -> str:
     """Body for Ora.script(..., secret=...). Starts the job, or reports the one that already exists."""
     _check_name(name)
     return (
@@ -89,6 +94,7 @@ def launch_script(name: str, run_sh: str, fresh: bool, reset: bool = False) -> s
         + ('rm -rf "$JOB/state"\n' if reset else '')
         + 'rm -f "$JOB/rc" "$JOB/rc.tmp" "$JOB/pid" "$JOB/pw" "$JOB/run.sh"\n'
         + "cat > \"$JOB/run.sh\" <<'DGBRUNSH'\n" + run_sh + "DGBRUNSH\n"
+        + "cat > \"$JOB/plan\" <<'DGBPLAN'\n" + "".join("%s %d\n" % (s, n) for s, n in plan) + "DGBPLAN\n"
         + 'chmod 700 "$JOB/run.sh"; mkfifo -m 600 "$JOB/pw" || { emit launch fail "mkfifo failed"; exit 0; }\n'
         + ': > "$JOB/log"\n'
         + 'setsid nohup bash "$JOB/run.sh" </dev/null >/dev/null 2>&1 &\n'
@@ -107,6 +113,10 @@ def status_script(name: str, start: int) -> str:
           'else sleep 2; if [ -f "$JOB/rc" ]; then emit state "done"; emit rc "$(cat "$JOB/rc")"; else emit state dead; fi; fi\n'
         + 'if grep -qE "Finished Duplicate Db|DGB-JOB-COMPLETE" "$JOB/log" 2>/dev/null; then emit finished 1; fi\n'
         + 'emit steps "$(ls "$JOB/state" 2>/dev/null | sed -n "s/\\.done$//p" | sort | tr "\\n" ",")"\n'
+        + 'emit plan "$(tr "\\n" "," < "$JOB/plan" 2>/dev/null)"\n'
+        + 'last=$(ls -t "$JOB/run.sh" "$JOB"/state/*.done 2>/dev/null | head -1)\n'
+        + '[ -n "$last" ] && emit age "$(( $(date +%s) - $(stat -c %Y "$last") ))"\n'
+        + 'if grep -qE "^Starting recover at|starting media recovery" "$JOB/log" 2>/dev/null; then emit recovering 1; fi\n'
         + 'total=$(wc -l < "$JOB/log" 2>/dev/null || echo 0); total=${total//[[:space:]]/}\n'
         + 'start=%d\n' % start
         + 'if [ "$start" -lt 0 ]; then start=$(( total > 100 ? total - 100 : 0 )); fi\n'
@@ -132,6 +142,13 @@ def parse_state(o) -> JobState:
     st.rc = int(rc) if rc.strip().lstrip("-").isdigit() else None
     st.finished_marker = o.val("finished") == "1"
     st.steps = [x for x in o.val("steps").split(",") if x]
+    for item in o.val("plan").split(","):
+        step, _, size = item.partition(" ")
+        if size.isdigit():
+            st.plan.append((step, int(size)))
+    age = o.val("age")
+    st.age = int(age) if age.isdigit() else 0
+    st.recovering = o.val("recovering") == "1"
     try:
         st.total = int(o.val("total", "0") or 0)
         st.start = int(o.val("start", "0") or 0)
@@ -145,8 +162,9 @@ def poll(ora: Ora, h: HostCfg, name: str, start: int) -> JobState:
     return parse_state(ora.script(h, status_script(name, start), timeout=90))
 
 
-def launch(ora: Ora, h: HostCfg, name: str, run_sh: str, secret: str, fresh: bool, reset: bool = False) -> str:
-    o = ora.script(h, launch_script(name, run_sh, fresh, reset), secret=secret, timeout=120)
+def launch(ora: Ora, h: HostCfg, name: str, run_sh: str, secret: str, fresh: bool, reset: bool = False,
+           plan: Sequence[Tuple[str, int]] = ()) -> str:
+    o = ora.script(h, launch_script(name, run_sh, fresh, reset, plan), secret=secret, timeout=120)
     r = o.first("launch") or []
     if not r:
         raise JobError("job launcher gave no answer: %s" % o.raw.strip()[-300:])
@@ -161,11 +179,23 @@ def abort(ora: Ora, h: HostCfg, name: str) -> bool:
 
 
 def follow(ora: Ora, h: HostCfg, name: str, start: int, log: Callable[[str], None],
-           sleep: Callable[[float], None], interval: float = 30.0, max_lost: float = 7200.0) -> JobState:
+           sleep: Callable[[float], None], interval: float = 30.0, max_lost: float = 7200.0,
+           on_state: Callable[[JobState], None] = lambda st: None) -> JobState:
     """Poll until the job is done. Survives connection loss for ``max_lost`` seconds of retries.
 
-    Returns the final JobState (state done/dead). A user cancel does NOT stop the remote job.
+    Returns the final JobState (state done/dead). A user cancel does NOT stop the remote job.  ``on_state`` is called
+    after every successful poll of a running job.
     """
+    try:
+        return _follow(ora, h, name, start, log, sleep, interval, max_lost, on_state)
+    except Cancelled:
+        log("Cancelled in the application. The RMAN job keeps running on %s - use 'Reconnect' or run this stage again "
+            "to re-attach, or 'Abort build job' to stop it." % h.host)
+        raise
+
+
+def _follow(ora: Ora, h: HostCfg, name: str, start: int, log: Callable[[str], None], sleep: Callable[[float], None],
+            interval: float, max_lost: float, on_state: Callable[[JobState], None]) -> JobState:
     pos = start
     lost = 0.0
     fails = 0
@@ -173,10 +203,6 @@ def follow(ora: Ora, h: HostCfg, name: str, start: int, log: Callable[[str], Non
     while True:
         try:
             st = poll(ora, h, name, pos)
-        except Cancelled:
-            log("Cancelled in the application. The RMAN job keeps running on %s - run this stage again to "
-                "re-attach, or use 'Abort build job' to stop it." % h.host)
-            raise
         except TransportError as e:
             fails += 1
             wait = min(60.0, 5.0 * fails)
@@ -199,6 +225,7 @@ def follow(ora: Ora, h: HostCfg, name: str, start: int, log: Callable[[str], Non
             if pos < st.total:      # drain the rest of the log
                 continue
             return st
+        on_state(st)
         sleep(wait_running)
         wait_running = min(interval, wait_running * 1.5)
 
@@ -215,6 +242,7 @@ class Step:
     text: str
     connect: str = ""            # rman: net service name for CONNECT TARGET (sql: connect through it; "" = local OS auth)
     aux: str = ""                # rman: net service name for CONNECT AUXILIARY
+    bytes: int = 0               # data this step copies (progress display)
     tolerate: tuple = ()         # error codes that do not fail the step (all codes of the step must be listed)
 
 

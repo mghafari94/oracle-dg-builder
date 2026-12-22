@@ -85,6 +85,11 @@ class Transport(ABC):
         if self._cancel.is_set():
             raise Cancelled("cancelled by user")
 
+    def sleep(self, seconds: float) -> None:
+        """Wait, but end at once when the user cancels."""
+        if self._cancel.wait(seconds):
+            self.check_cancel()
+
     @abstractmethod
     def run(self, h: HostCfg, script: str, secret: Optional[str] = None,
             timeout: int = 900, on_line: LineCb = None) -> RunResult: ...

@@ -14,13 +14,13 @@ from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
 from . import facts as factsmod
-from . import netconf, rmangen, util, versions
+from . import netconf, progress, rmangen, util, versions
 from .facts import Facts
 from .models import HostCfg, Profile, validate
 from .remote import Ora, Out, sqlplus_block, sqlplus_remote_block
 from . import job as jobmod
 from . import methods
-from .transport import Transport
+from .transport import Transport, TransportError
 
 
 class StageError(Exception):
@@ -37,6 +37,9 @@ class Ctx:
     confirm: Callable[[str, str], bool] = lambda title, msg: False
     facts: Optional[Facts] = None
     sleep: Callable[[float], None] = time.sleep
+    on_progress: Callable[["progress.Progress"], None] = lambda p: None
+    on_job: Callable[[str, str, str], None] = lambda host, name, state: None      # state: running | copied | failed
+    attach_only: bool = False          # reconnect to a job of an earlier run; never start a new copy
 
     def need_facts(self, refresh: bool = False) -> Facts:
         if self.facts is None or refresh:
@@ -508,7 +511,10 @@ def stage_duplicate_active(ctx: Ctx, preview: bool = False) -> str:
         ctx.log("A finished duplicate job exists on %s - reading its result." % Hd.host)
         for line in cur.lines:
             ctx.log("  " + line)
-        return _finish_duplicate(_rman_errors(cur.lines), jobmod.poll(ctx.ora, Hd, name, 10 ** 9))
+        return _job_result(ctx, Hd, name, _rman_errors(cur.lines))
+    if ctx.attach_only:
+        raise StageError("there is no running or finished copy job %s on %s to reconnect to. Run 'Prepare standby' and "
+                         "stage 4 to start the copy." % (name, Hd.host))
     if st_inst != "STARTED":
         raise StageError("the standby instance must be in NOMOUNT before the duplicate (state: %s). "
                          "Run 'Prepare standby' first." % (st_inst or "not running"))
@@ -519,7 +525,7 @@ def stage_duplicate_active(ctx: Ctx, preview: bool = False) -> str:
     ctx.log("Starting RMAN DUPLICATE as a detached job on %s ..." % Hd.host)
     run_sh = jobmod.run_script_text(Hd, name, prof.dup_alias, prof.stby_alias, block)
     try:
-        r = jobmod.launch(ctx.ora, Hd, name, run_sh, secret, fresh=True)
+        r = jobmod.launch(ctx.ora, Hd, name, run_sh, secret, fresh=True, plan=[("copy", f.df_total)])
     except jobmod.JobError as e:
         raise StageError(str(e))
     ctx.log("  job %s %s. It keeps running if this connection drops or the application is closed; "
@@ -542,18 +548,40 @@ def _follow_job(ctx: Ctx, h: HostCfg, name: str, first: "jobmod.JobState", resum
     for line in first.lines:
         ctx.log("  " + line)
     pos = first.start + len(first.lines)
+    ctx.on_job(h.host, name, "running")
+    P, S = ctx.prof.primary, ctx.prof.standby
+    meter = progress.Meter(ctx.ora, name, [h] if h in (P, S) and name != job_name(ctx.prof) else [h, S],
+                           int(ctx.need_facts().p("db_block_size", "0") or 0))
 
     def log(line: str) -> None:
         if re.match(ERR_RE, line):
             errs.append(line.strip())
         ctx.log(line)
 
+    def on_state(st: "jobmod.JobState") -> None:
+        try:
+            ctx.on_progress(meter.measure(st))
+        except TransportError:
+            pass                      # only the display; the next poll deals with a lost connection
+
     try:
         if first.state == "running" or pos < first.total:
-            jobmod.follow(ctx.ora, h, name, pos, log, ctx.sleep)
+            jobmod.follow(ctx.ora, h, name, pos, log, ctx.sleep, on_state=on_state)
     except jobmod.JobError as e:
         raise StageError(str(e))
-    return _finish_duplicate(errs, jobmod.poll(ctx.ora, h, name, 10 ** 9), resumable, what)
+    return _job_result(ctx, h, name, errs, resumable, what)
+
+
+def _job_result(ctx: Ctx, h: HostCfg, name: str, errs: List[str], resumable: bool = False, what: str = "RMAN DUPLICATE") -> str:
+    final = jobmod.poll(ctx.ora, h, name, 10 ** 9)
+    try:
+        msg = _finish_duplicate(errs, final, resumable, what)
+    except StageError:
+        ctx.on_job(h.host, name, "failed")
+        raise
+    ctx.on_job(h.host, name, "copied")
+    ctx.on_progress(progress.Progress(name, 100, phase="finished"))
+    return msg
 
 
 def _finish_duplicate(errs: List[str], final: "jobmod.JobState", resumable: bool = False, what: str = "RMAN DUPLICATE") -> str:
@@ -587,6 +615,18 @@ def build_jobs(prof: Profile) -> List[Tuple[HostCfg, str]]:
     return jobs
 
 
+def require_job(ctx: Ctx) -> None:
+    """For 'Reconnect': at least one job of this build must exist on the servers."""
+    jobs = build_jobs(ctx.prof)
+    for h, name in jobs:
+        st = jobmod.poll(ctx.ora, h, name, 10 ** 9)
+        if st.state != "none":
+            ctx.log("  job %s on %s: %s" % (name, h.host, st.state))
+            return
+    raise StageError("no build job was found on %s. The copy has not been started, or its job directory was removed."
+                     % ", ".join(dict.fromkeys(h.host for h, _n in jobs)))
+
+
 def abort_jobs(ctx: Ctx) -> List[str]:
     """Stop every running job of this build; returns the names of the jobs that were stopped."""
     return [name for h, name in build_jobs(ctx.prof) if jobmod.abort(ctx.ora, h, name)]
@@ -612,6 +652,11 @@ def _run_steps(ctx: Ctx, h: HostCfg, name: str, steps, on_standby: bool) -> None
         ctx.log("Job %s is already running on %s - re-attaching (last %d log lines):" % (name, h.host, len(cur.lines)))
         _follow_job(ctx, h, name, cur, resumable=True, what="job " + name)
         return
+    if (on_standby and cur.state == "done" and cur.rc == 0 and cur.finished_marker
+            and _inst_state(ctx, ctx.prof.standby) != "STARTED"):
+        ctx.log("Job %s has already finished on %s." % (name, h.host))
+        _job_result(ctx, h, name, [], resumable=True, what="job " + name)
+        return
     reset = True
     if cur.steps:
         todo = [s.id for s in steps if s.id not in cur.steps]
@@ -625,7 +670,8 @@ def _run_steps(ctx: Ctx, h: HostCfg, name: str, steps, on_standby: bool) -> None
             ctx.log("  resuming job %s; finished steps are skipped: %s" % (name, ", ".join(cur.steps)))
     run_sh = jobmod.steps_script_text(h, name, steps)
     try:
-        r = jobmod.launch(ctx.ora, h, name, run_sh, secret, fresh=True, reset=reset)
+        r = jobmod.launch(ctx.ora, h, name, run_sh, secret, fresh=True, reset=reset,
+                          plan=[(s.id, s.bytes) for s in steps])
     except jobmod.JobError as e:
         raise StageError(str(e))
     ctx.log("  job %s %s on %s. It keeps running if this connection drops or the application is closed; run this "
@@ -689,7 +735,7 @@ def stage_backup_restore(ctx: Ctx, preview: bool = False) -> str:
     prof = ctx.prof
     P, S = prof.primary, prof.standby
     files = _list_files(ctx)
-    p1 = methods.primary_backup_steps(prof)
+    p1 = methods.primary_backup_steps(prof, files)
     p2 = methods.standby_restore_steps(prof, files)
     n1, n2 = methods.jn("bk_", prof), methods.jn("rs_", prof)
     text = ("-- Backup based build through the shared directory %s (must be readable and writable at the same path on both\n"

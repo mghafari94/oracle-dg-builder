@@ -23,7 +23,9 @@ def qapp():
 
 @pytest.fixture
 def win(qapp, env, monkeypatch, tmp_path):
+    from PySide6.QtCore import QSettings
     monkeypatch.setattr(gui, "app_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(gui, "QSettings", lambda *a: QSettings(str(tmp_path / "settings.ini"), QSettings.IniFormat))
     monkeypatch.setattr(QMessageBox, "critical", lambda *a, **k: print("CRITICAL:", a[1:3]))
     monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: QMessageBox.Ok)
     monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: QMessageBox.Ok)

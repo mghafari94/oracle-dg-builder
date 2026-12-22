@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import List
+from typing import List, Sequence
 
 from . import rmangen, util
 from .facts import Facts
@@ -135,6 +135,7 @@ def _names_check(prof: Profile, files: List[DataFile]) -> List[Step]:
 def _batch_steps(prof: Profile, files: List[DataFile], from_service: bool) -> List[Step]:
     steps = []
     omf = prof.layout == "omf"
+    size = {d.num: d.bytes for d in files}
     for i, nums in enumerate(batches(files, int(prof.restore_batch)), 1):
         L = ["run {"] + _channels(prof)
         if omf:
@@ -148,7 +149,7 @@ def _batch_steps(prof: Profile, files: List[DataFile], from_service: bool) -> Li
         if omf:
             L += ["  switch datafile %d;" % n for n in nums]
         L.append("}")
-        steps.append(Step("b%03d" % i, "rman", "\n".join(L), prof.stby_alias))
+        steps.append(Step("b%03d" % i, "rman", "\n".join(L), prof.stby_alias, bytes=sum(size[n] for n in nums)))
     return steps
 
 
@@ -164,7 +165,7 @@ def _backup_fmt(prof: Profile, tag: str) -> str:
     return "format '%s/dgb_%s' tag '%s'" % (prof.stage_dir.rstrip("/"), "%s", tag)
 
 
-def primary_backup_steps(prof: Profile) -> List[Step]:
+def primary_backup_steps(prof: Profile, files: Sequence[DataFile] = ()) -> List[Step]:
     D = prof.stage_dir.rstrip("/")
     P = prof.prim_alias
     comp = "as compressed backupset " if prof.dup_method == "compressed" else ""
@@ -172,7 +173,7 @@ def primary_backup_steps(prof: Profile) -> List[Step]:
         "  backup %sincremental level 0 database%s format '%s/dgb_db_%%U' tag 'DGB_L0';" % (comp, _section(prof), D), "}"]
     arc = ["sql 'alter system archive log current';", "run {"] + _channels(prof) + [
         "  backup archivelog all format '%s/dgb_arc_%%U' tag 'DGB_ARC';" % D, "}"]
-    return [Step("l0", "rman", "\n".join(l0), P),
+    return [Step("l0", "rman", "\n".join(l0), P, bytes=sum(d.bytes for d in files)),
             Step("arc", "rman", "\n".join(arc), P),
             Step("cfrm", "bash", "rm -f %s" % util.sh(D + "/dgb_stby_cf.bkp")),
             Step("cf", "rman", "backup current controlfile for standby format '%s/dgb_stby_cf.bkp' tag 'DGB_CF';" % D, P)]
